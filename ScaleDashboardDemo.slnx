@@ -1,0 +1,10 @@
+<Solution>
+  <Project Path="Dashboard.AApi/Dashboard.AApi.csproj" Id="b9d1e4ac-4e50-413c-91e1-dfadc6f1e44f" />
+  <Project Path="DashboartdCardDTO/BlazorDashboard.Shared.csproj" Id="23c2866c-8704-4a99-9d72-3ad6ae15330b" />
+  <Project Path="ScaleDashboardDemo/ScaleDashboardDemo.Client/ScaleDashboardDemo.Client.csproj" />
+  <Project Path="ScaleDashboardDemo/ScaleDashboardDemo/ScaleDashboardDemo.csproj" />
+  <Project Path="ScaleDatabase/ScaleDatabase.sqlproj" Id="02da8288-d59e-4799-b182-e268e04f8748">
+    <Build />
+    <Deploy />
+  </Project>
+</Solution>

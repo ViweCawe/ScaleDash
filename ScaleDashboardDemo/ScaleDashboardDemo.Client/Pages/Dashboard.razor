@@ -1,0 +1,53 @@
+﻿@page "/dashboard"
+@using BlazorDashboard.Shared.DTO
+
+<h3>Dashboard</h3>
+
+<MudSelect T="int" Label="Choose Dashboard Cards" MultiSelection="true"
+        SelectedValues="_selectedCards"
+        SelectedValuesChanged="@(cardIds => OnCardSelectionChanged(cardIds))">
+        @foreach (var option in _AllCards)
+        {
+            <MudSelectItem T="int" Value="@option.Id">@option.Title</MudSelectItem>
+        }   
+</MudSelect>
+
+<MudGrid>
+    @foreach(var card in _showCards)
+    {
+        <MudItem xs="12" sm="6" md="4">
+            <MudCard>
+                <MudCardHeader>
+                    <MudText Typo="Typo.h6">@card.Title</MudText>
+                    <MudIconButton Icon="@Icons.Material.Filled.Close" OnClick="@(() => RemoveCard(card.Id))"></MudIconButton>
+                </MudCardHeader>
+            </MudCard>
+        </MudItem>
+    }
+    </MudGrid>
+@code {
+    IReadOnlyCollection<int> _selectedCards = new List<int>();
+    List<DashboardCardDTO> _showCards = new();
+    List<DashboardCardDTO> _AllCards = new List<DashboardCardDTO>
+
+    {
+        new DashboardCardDTO { Id = 1, Title = "Lower Station 1", Content = "This is TurnStile 1" },
+        new DashboardCardDTO { Id = 2, Title = "Upper Station", Content = "This is Upper Station Turnstile" },
+        new DashboardCardDTO { Id = 3, Title = "Lower Station 2", Content = "This is Lower Station 2 Turnstile" }
+    };
+    private void OnCardSelectionChanged(IReadOnlyCollection<int> cardIds)
+    {
+        _selectedCards = cardIds;
+        _showCards = _AllCards.Where(card => _selectedCards.Contains(card.Id)).ToList();
+    }
+    private void RemoveCard( int cardId)
+    {
+        var tmp = _selectedCards.ToHashSet(); // Muteable copy of the selected cards
+        tmp.Remove(cardId); // Remove the card from the selected cards
+        _selectedCards = tmp; // Update the selected cards
+
+        _showCards = _AllCards.Where(card => _selectedCards.Contains(card.Id)).ToList(); // Update the displayed cards
+        
+    }
+
+}

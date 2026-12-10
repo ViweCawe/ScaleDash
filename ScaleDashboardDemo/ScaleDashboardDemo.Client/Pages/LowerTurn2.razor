@@ -1,0 +1,35 @@
+﻿@using MudBlazor.Charts;
+<h3>LowerTurn2</h3>
+
+<MudChart ChartType="ChartType.Bar" ChartSeries="_series" ChartLabels="@_xAxisLabels"
+          ChartOptions="@_options" Width="100%" Height="100%" MatchBoundsToSize="true" />
+
+@code {
+
+    List<ChartSeries<double>> _series = new List<ChartSeries<double>>()
+    {
+        new ChartSeries<double>
+        {
+            Name = "Lower Turnstile 1",
+            Data = new List<double> { 10, 20, 30, 40, 50 }
+        },
+        new ChartSeries<double>
+        {
+            Name = "Lower Turnstile 2",
+            Data = new List<double> { 15, 25, 35, 45, 55 }
+        },
+        new ChartSeries<double>
+        {
+            Name = "Upper Turnstile",
+            Data = new List<double> { 5, 15, 25, 35, 45 }
+        }
+    };
+    string[] _xAxisLabels = new string[] { "Mon", "Tue", "Wed", "Thu", "Fri" };
+    BarChartOptions _options = new BarChartOptions
+    {
+        XAxisTitle = "Day",
+        YAxisTitle = "Boarding Count",
+        FixedBarWidth = 20,
+    };
+  
+}

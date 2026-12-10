@@ -1,0 +1,36 @@
+﻿@using MudBlazor.Charts
+
+<h3>Person Weight Count</h3>
+
+<MudTable Items="_matches" Hover Dense Bordered Striped>
+    <HeaderContent>
+        <MudTh>Person</MudTh>
+        <MudTh>Weight</MudTh>
+        <MudTh>Other</MudTh>
+    </HeaderContent>
+
+    <RowTemplate>
+        <MudTd DataLabel="Person">@context.Person</MudTd>
+        <MudTd DataLabel="Weight" >@context.Weight</MudTd>
+        <MudTd DataLabel="Other">@context.Other</MudTd>
+    </RowTemplate>
+</MudTable>
+
+
+@code {
+
+    IEnumerable<WeightCount> _matches = new List<WeightCount>()
+    {
+        new WeightCount { Person = "Person 1", Weight = 70.5, Other = 1.2 },
+        new WeightCount { Person = "Person 2", Weight = 60.2, Other = 0.8 },
+        new WeightCount { Person = "Person 3", Weight = 80.1, Other = 1.5 },
+        new WeightCount { Person = "Person 4", Weight = 55.3, Other = 0.9 },
+    };
+
+    class WeightCount
+    {
+        public string Person { get; set; } = string.Empty;
+        public double Weight { get; set; } = 0;
+        public double Other { get; set; } = 0;
+    }
+}

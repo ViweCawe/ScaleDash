@@ -1,0 +1,39 @@
+﻿@using MudBlazor.Charts;
+
+<MudChart ChartType="ChartType.Line" ChartSeries="_series" ChartLabels="@_AxisLabels"
+          ChartOptions="@_options" Width="100%" Height="100%" MatchBoundsToSize="true" />
+
+<h3>Scale Loading Per Turn stile</h3>
+
+@code {
+
+    List<ChartSeries<double>> _series = new List<ChartSeries<double>>()
+    {
+        new ChartSeries<double>
+        {
+            Name = "Lower Turnstile 1",
+            Data = new List<double> { 10, 20, 30, 40, 50 }
+        },
+        new ChartSeries<double>
+        {
+            Name = "Lower Turnstile 2",
+            Data = new List<double> { 15, 25, 35, 45, 55 }
+        },
+
+        new ChartSeries<double>
+        {
+            Name = "Upper Turnstile",
+            Data = new List<double> { 5, 15, 25, 35, 45 }
+        }
+
+    };
+
+    string[] _AxisLabels = new string[] { "Mon", "Tue", "Wed", "Thu", "Fri" };
+
+    LineChartOptions _options = new LineChartOptions
+    {
+        XAxisTitle = "Day",
+        YAxisTitle = "Boarding Count",
+        ShowDataMarkers = true,
+    };
+}
