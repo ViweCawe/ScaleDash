@@ -1,16 +1,23 @@
 ﻿@page "/dashboard"
 @using BlazorDashboard.Shared.DTO
+@inject HttpClient _Http
+@inject ISnackbar Snackbar
 
 <h3>Dashboard</h3>
 
-<MudSelect T="int" Label="Choose Dashboard Cards" MultiSelection="true"
-        SelectedValues="_selectedCards"
-        SelectedValuesChanged="@(cardIds => OnCardSelectionChanged(cardIds))">
+<MudStack Row>
+    <MudSelect T="int" Label="Choose Dashboard Cards" MultiSelection="true"
+               SelectedValues="_selectedCards"
+               SelectedValuesChanged="@(cardIds => OnCardSelectionChanged(cardIds))">
         @foreach (var option in _AllCards)
         {
             <MudSelectItem T="int" Value="@option.Id">@option.Title</MudSelectItem>
-        }   
-</MudSelect>
+        }
+    </MudSelect>
+    <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="SaveLayout">
+        Update Dashboard
+    </MudButton>
+</MudStack>
 
 <MudGrid>
     @foreach(var card in _showCards)
@@ -28,13 +35,17 @@
 @code {
     IReadOnlyCollection<int> _selectedCards = new List<int>();
     List<DashboardCardDTO> _showCards = new();
-    List<DashboardCardDTO> _AllCards = new List<DashboardCardDTO>
+    List<DashboardCardDTO> _AllCards = new();
 
+    protected override async Task OnInitializedAsync()
     {
-        new DashboardCardDTO { Id = 1, Title = "Lower Station 1", Content = "This is TurnStile 1" },
-        new DashboardCardDTO { Id = 2, Title = "Upper Station", Content = "This is Upper Station Turnstile" },
-        new DashboardCardDTO { Id = 3, Title = "Lower Station 2", Content = "This is Lower Station 2 Turnstile" }
-    };
+        await base.OnInitializedAsync();
+        _AllCards = await _Http.GetFromJsonAsync<List<DashboardCardDTO>>("api/dashboard/getallcards") ?? new List<DashboardCardDTO>();
+
+        var userCards = await _Http.GetFromJsonAsync<List<DashboardCardDTO>>("api/dashboard/getuserdashboardcards/1") ?? new List<DashboardCardDTO>();
+    }
+
+
     private void OnCardSelectionChanged(IReadOnlyCollection<int> cardIds)
     {
         _selectedCards = cardIds;
@@ -47,7 +58,20 @@
         _selectedCards = tmp; // Update the selected cards
 
         _showCards = _AllCards.Where(card => _selectedCards.Contains(card.Id)).ToList(); // Update the displayed cards
-        
+
     }
 
+    async Task SaveLayout()
+    {
+        var response = await _Http.PostAsJsonAsync("api/dashboard/updateuserdashboard/1", _selectedCards);
+
+        if (response.IsSuccessStatusCode)
+        {
+            Snackbar.Add("Dashboard layout updated successfully.", Severity.Success);
+        }
+        else
+        {
+            Snackbar.Add("Failed to update dashboard layout.", Severity.Error);
+        }  
+    }
 }

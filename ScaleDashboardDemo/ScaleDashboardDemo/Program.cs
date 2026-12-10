@@ -9,10 +9,18 @@ builder.Services.AddRazorComponents()
     .AddInteractiveServerComponents()
     .AddInteractiveWebAssemblyComponents();
 builder.Services.AddMudServices();
+var apiUrl = builder.Configuration["DashboardApiUrl"] ?? "https://localhost:7098";
+builder.Services.AddHttpClient("DashboardApi", client =>
+{
+    client.BaseAddress = new Uri(apiUrl);
+});
+//
+builder.Services.AddScoped(sp => sp.GetRequiredService<IHttpClientFactory>().CreateClient("DashboardApi"));
+
 var app = builder.Build();
 
 // Configure the HTTP request pipeline.
-if (app.Environment.IsDevelopment())
+if (app.Environment.IsDevelopment()) 
 {
     app.UseWebAssemblyDebugging();
 }
