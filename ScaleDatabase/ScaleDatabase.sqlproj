@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003" ToolsVersion="4.0">
   <PropertyGroup>
     <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
@@ -55,6 +55,21 @@
   <Import Condition="'$(SQLDBExtensionsRefPath)' != ''" Project="$(SQLDBExtensionsRefPath)\Microsoft.Data.Tools.Schema.SqlTasks.targets" />
   <Import Condition="'$(SQLDBExtensionsRefPath)' == ''" Project="$(MSBuildExtensionsPath)\Microsoft\VisualStudio\v$(VisualStudioVersion)\SSDT\Microsoft.Data.Tools.Schema.SqlTasks.targets" />
   <ItemGroup>
+    <Build Include="dbo\Tables\IndicatorFrames.sql" />
+    <Build Include="dbo\Tables\IndicatorRecords.sql" />
+    <Build Include="dbo\Tables\TramTrips.sql" />
+    <Build Include="dbo\Tables\QueueObservations.sql" />
+    <Build Include="dbo\Tables\ScaleWeighments.sql" />
+    <Build Include="dbo\StoredProcedures\IndicatorFrame_GetPending.sql" />
+    <Build Include="dbo\StoredProcedures\IndicatorFrame_Process.sql" />
+    <Build Include="dbo\StoredProcedures\IndicatorFrame_Store.sql" />
+    <Build Include="dbo\StoredProcedures\QueueObservation_GetLatest.sql" />
+    <Build Include="dbo\StoredProcedures\QueueObservation_Record.sql" />
+    <Build Include="dbo\StoredProcedures\ScaleWeighment_GetRecent.sql" />
+    <Build Include="dbo\StoredProcedures\ScaleWeighment_RecordSimulation.sql" />
+    <Build Include="dbo\StoredProcedures\TramTrip_GetLiveAnalytics.sql" />
+    <Build Include="dbo\StoredProcedures\TramTrip_GetRecent.sql" />
+    <Build Include="dbo\StoredProcedures\TramTrip_GetReport.sql" />
     <Folder Include="Properties" />
   </ItemGroup>
 </Project>
