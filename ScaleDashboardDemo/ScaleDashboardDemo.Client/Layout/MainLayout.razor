@@ -1,4 +1,4 @@
-﻿@inherits LayoutComponentBase
+@inherits LayoutComponentBase
 
 <MudThemeProvider IsDarkMode =" true" />
 <MudPopoverProvider />
@@ -10,7 +10,7 @@
         <MudIconButton Icon="@Icons.Material.Filled.Menu" Color="Color.Inherit" Edge="Edge.Start" 
                     OnClick="@((e) => DrawerToggle())" />
         <MudIconButton Icon="@Icons.Material.Filled.Home" Color="Color.Inherit" Href="/"/>
-        My Application
+        Cable Car Operations
     </MudAppBar>
 
     <MudDrawer @bind-Open="@_drawerOpen">

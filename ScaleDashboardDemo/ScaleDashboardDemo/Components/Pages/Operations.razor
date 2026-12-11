@@ -1,0 +1,427 @@
+@page "/"
+@page "/dashboard/{View?}"
+@implements IAsyncDisposable
+@using Microsoft.Data.SqlClient
+@using Microsoft.Extensions.Options
+@using ScaleDashboardDemo.Hubs
+@using ScaleDashboardDemo.Telemetry
+@inject TelemetryStore Store
+@inject DashboardUpdateService Updates
+@inject IOptions<TelemetryOptions> Configuration
+@inject TimeProvider Clock
+@inject ILogger<Operations> Logger
+
+<PageTitle>@Title | ScaleDash</PageTitle>
+
+<MudContainer MaxWidth="MaxWidth.Large" Class="py-6">
+    <h1>@Title</h1>
+
+    @if (Options.Simulation.Enabled)
+    {
+        <MudAlert Severity="Severity.Info" Class="my-4">Simulation · Random scale readings and paired test trips every @Options.Simulation.CycleSeconds seconds.</MudAlert>
+    }
+
+    @if (!Store.IsConfigured)
+    {
+        <MudAlert Severity="Severity.Info" Class="my-4">Configure the ScaleDatabase connection to load and save trip data.</MudAlert>
+    }
+    else if (_error is not null)
+    {
+        <MudAlert Severity="Severity.Error" Class="my-4">@_error</MudAlert>
+    }
+
+    @if (View == "history")
+    {
+        <MudStack Row Wrap="Wrap.Wrap" Class="my-4">
+            <label>Station
+                <select class="form-select" @bind="_historyStation">
+                    <option value="">All stations</option>
+                    @foreach (var station in Options.Stations)
+                    {
+                        <option value="@station.Id">@station.Name</option>
+                    }
+                </select>
+            </label>
+            <label>From <input class="form-control" type="date" @bind="_from" /></label>
+            <label>Through <input class="form-control" type="date" @bind="_through" /></label>
+            <MudButton Variant="Variant.Filled" Color="Color.Primary" Disabled="@(!Store.IsConfigured)"
+                       OnClick="ApplyFilterAsync">Apply dates</MudButton>
+        </MudStack>
+        @if (_report is { } report)
+        {
+            <MudText Class="mb-3">@report.Totals.TripCount completed trips · @report.Totals.People passengers · @report.Totals.Kg.ToString("N1") kg</MudText>
+            <MudSimpleTable Dense Hover>
+                <thead><tr><th>Station</th><th>Recorded end</th><th>Passengers</th><th>Load</th><th>Capacity</th><th>Feed status</th></tr></thead>
+                <tbody>
+                    @foreach (var row in report.Rows)
+                    {
+                        <tr>
+                            <td>@StationName(row.StationId)</td>
+                            <td>@Format(row.EndAtUtc)</td>
+                            <td>@row.People / @row.MaxPeople</td>
+                            <td>@row.Kg.ToString("N1") kg</td>
+                            <td>@row.MaxKg.ToString("N1") kg</td>
+                            <td>@(row.Partial ? "Partial summary" : "Complete")</td>
+                        </tr>
+                    }
+                </tbody>
+            </MudSimpleTable>
+            @if (report.Rows.Count == 0)
+            {
+                <MudText>No completed trips in this date range.</MudText>
+            }
+            else if (report.Totals.TripCount > report.Rows.Count)
+            {
+                <MudText Class="mt-2">Showing the latest @report.Rows.Count trips in this range.</MudText>
+            }
+        }
+    }
+    else if (View == "queue")
+    {
+        <MudStack Row Wrap="Wrap.Wrap" Class="my-4">
+            <label>Station
+                <select class="form-select" @bind="_queueStation">
+                    @foreach (var station in Options.Stations)
+                    {
+                        <option value="@station.Id">@station.Name</option>
+                    }
+                </select>
+            </label>
+            <label>People waiting <input class="form-control" type="number" min="0" max="@TelemetryOptions.MaximumQueuePeople" @bind="_peopleWaiting" /></label>
+            <label class="align-self-center"><input type="checkbox" @bind="_serviceRunning" /> Service running</label>
+            <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="SaveQueueAsync"
+                       Disabled="@(!Store.IsConfigured || _saving)">Save observation</MudButton>
+        </MudStack>
+        @if (_queueMessage is not null)
+        {
+            <MudAlert Severity="@(_queueFailed ? Severity.Error : Severity.Success)" Class="my-4">@_queueMessage</MudAlert>
+        }
+        <MudGrid>
+            @foreach (var station in _stations)
+            {
+                <MudItem xs="12" md="6">
+                    <MudCard>
+                        <MudCardContent>
+                            <MudText Typo="Typo.h5">@station.Options.Name</MudText>
+                            <MudText>Typical departure interval · @IntervalLabel(station.Wait)</MudText>
+                            <MudText>Last queue count · @(station.Queue is { } queue ? $"{queue.PeopleWaiting} at {Format(queue.ObservedAtUtc)}" : "Unavailable")</MudText>
+                            <MudText>Estimated wait · @WaitLabel(station.Wait)</MudText>
+                        </MudCardContent>
+                    </MudCard>
+                </MudItem>
+            }
+        </MudGrid>
+    }
+    else
+    {
+        <MudText Class="mb-4">The indicator reports a completed load when the operator presses BEGIN.</MudText>
+        <MudGrid>
+            @foreach (var station in _stations)
+            {
+                <MudItem xs="12" md="6">
+                    <MudCard>
+                        <MudCardContent>
+                            <MudText Typo="Typo.h5">@station.Options.Name</MudText>
+                            <MudText>Feed · @station.Feed.State</MudText>
+                            <MudText>Last accepted record · @Format(station.Feed.LastAcceptedUtc) @RecordAge(station.Feed.LastAcceptedUtc)</MudText>
+                            @if (station.Trip is { } trip)
+                            {
+                                <MudText Class="mt-3" Typo="Typo.h4">@trip.Kg.ToString("N1") kg</MudText>
+                                <MudText>@trip.People passengers · @trip.PercentUsed.ToString("N1")% weight capacity used</MudText>
+                                <MudText>Limits · @trip.MaxKg.ToString("N1") kg / @trip.MaxPeople people</MudText>
+                                <MudText>Recorded car end · @Format(trip.EndAtUtc)</MudText>
+                                <MudText>Recorded counting period · @((trip.EndAtUtc - trip.StartAtUtc).TotalMinutes.ToString("N1")) min</MudText>
+                                @if (trip.Partial)
+                                {
+                                    <MudText>Partial feed summary</MudText>
+                                }
+                            }
+                            else
+                            {
+                                <MudText Class="mt-3">No completed load recorded.</MudText>
+                            }
+                            <TripElapsedTimer RecordedEndUtc="station.Trip?.EndAtUtc"
+                                              PreviousInterval="station.PreviousTripInterval" />
+                        </MudCardContent>
+                    </MudCard>
+                </MudItem>
+            }
+        </MudGrid>
+        <LiveAnalyticsPanel Snapshot="_analytics" Stations="Options.Stations" StationId="_analyticsStation"
+                            StationIdChanged="SelectAnalyticsStationAsync" />
+
+        <MudPaper Outlined Class="pa-4 mt-5">
+            <MudText Typo="Typo.h6">Individual scale weights</MudText>
+            @if (!Options.Simulation.Enabled)
+            {
+                <MudText Typo="Typo.body2">Individual readings require a per-weighment feed. The current Statistics feed supplies completed-trip totals.</MudText>
+            }
+            @if (_weighments.Count > 0)
+            {
+                <MudSimpleTable Dense Hover Class="mt-3">
+                    <thead><tr><th>Time</th><th>Station</th><th>Weight (kg)</th><th>Source</th></tr></thead>
+                    <tbody>
+                        @foreach (var reading in _weighments)
+                        {
+                            <tr @key="reading.ReadingId" data-reading-id="@reading.ReadingId">
+                                <td>@Format(reading.RecordedAtUtc)</td>
+                                <td>@StationName(reading.StationId)</td>
+                                <td>@reading.Kg.ToString("N1")</td>
+                                <td>@(reading.IsSimulated ? "Simulated" : "Indicator")</td>
+                            </tr>
+                        }
+                    </tbody>
+                </MudSimpleTable>
+            }
+            else if (Options.Simulation.Enabled)
+            {
+                <MudText Typo="Typo.body2">Waiting for the first simulated reading.</MudText>
+            }
+        </MudPaper>
+    }
+</MudContainer>
+
+@code {
+    [Parameter] public string? View { get; set; }
+
+    private sealed record StationDisplay(StationOptions Options, FeedStatus Feed, TripRow? Trip,
+        QueueObservation? Queue, WaitEstimate Wait, TimeSpan? PreviousTripInterval);
+
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly SemaphoreSlim _refresh = new(1);
+    private Task? _timer;
+    private StationDisplay[] _stations = [];
+    private TripReport? _report;
+    private LiveTripAnalytics? _analytics;
+    private IReadOnlyList<ScaleWeighment> _weighments = [];
+    private string _analyticsStation = "Top";
+    private string? _error;
+    private string? _queueMessage;
+    private bool _queueFailed;
+    private bool _saving;
+    private bool _refreshPending;
+    private string _historyStation = "";
+    private string? _appliedStation;
+    private DateTime _from;
+    private DateTime _through;
+    private DateTime _appliedFrom;
+    private DateTime _appliedThrough;
+    private string _queueStation = "Top";
+    private int _peopleWaiting;
+    private bool _serviceRunning = true;
+    private TelemetryOptions Options => Configuration.Value;
+    private string Title => View switch { "history" => "Trip history", "queue" => "Queue and wait", _ => "Live operations" };
+
+    protected override void OnInitialized()
+    {
+        _through = TelemetryOptions.SiteTime(Clock.GetUtcNow().UtcDateTime).Date;
+        _from = _through;
+        _appliedFrom = _from;
+        _appliedThrough = _through;
+        _stations = Options.Stations.Select(station => new StationDisplay(station, Updates.Get(station.Id),
+            null, null, new WaitEstimate(null, "Awaiting trip data"), null)).ToArray();
+        Updates.Changed += ScheduleRefresh;
+        _timer = UpdateFreshnessAsync(_lifetime.Token);
+    }
+
+    protected override async Task OnParametersSetAsync() => await RefreshAsync();
+
+    private async Task SelectAnalyticsStationAsync(string stationId)
+    {
+        if (!Options.Stations.Any(station => station.Id == stationId))
+            return;
+        _analyticsStation = stationId;
+        _analytics = null;
+        await RefreshAsync();
+    }
+
+    private async Task ApplyFilterAsync()
+    {
+        if (_from.Year < 2000 || _through >= new DateTime(2200, 1, 1) || _from > _through)
+        {
+            _error = "Choose a valid start and end date.";
+            return;
+        }
+
+        _appliedFrom = _from;
+        _appliedThrough = _through;
+        _appliedStation = _historyStation.Length == 0 ? null : _historyStation;
+        await RefreshAsync();
+    }
+
+    private async Task SaveQueueAsync()
+    {
+        if (_peopleWaiting is < 0 or > TelemetryOptions.MaximumQueuePeople ||
+            !Options.Stations.Any(station => station.Id == _queueStation))
+        {
+            _queueFailed = true;
+            _queueMessage = "Choose a station and enter a valid queue count.";
+            return;
+        }
+
+        _saving = true;
+        try
+        {
+            await Store.RecordQueueAsync(_queueStation, Clock.GetUtcNow().UtcDateTime,
+                _peopleWaiting, _serviceRunning, _lifetime.Token);
+            _queueFailed = false;
+            _queueMessage = "Queue observation saved.";
+            Updates.Invalidate();
+        }
+        catch (SqlException ex)
+        {
+            Logger.LogWarning("Could not record queue observation. SQL error {Number}", ex.Number);
+            _queueFailed = true;
+            _queueMessage = "The queue observation could not be saved.";
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            _saving = false;
+        }
+    }
+
+    private void ScheduleRefresh() => _ = InvokeAsync(async () =>
+    {
+        await RefreshAsync();
+        if (!_lifetime.IsCancellationRequested)
+            StateHasChanged();
+    });
+
+    private async Task UpdateFreshnessAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                if (View != "history" || _error is not null)
+                    ScheduleRefresh();
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+    }
+
+    private async Task RefreshAsync()
+    {
+        if (_lifetime.IsCancellationRequested)
+            return;
+        if (!_refresh.Wait(0))
+        {
+            _refreshPending = true;
+            return;
+        }
+
+        try
+        {
+            do
+            {
+                _refreshPending = false;
+                await LoadViewAsync(_lifetime.Token);
+            } while (_refreshPending && !_lifetime.IsCancellationRequested);
+        }
+        catch (SqlException ex)
+        {
+            Logger.LogWarning("Could not load dashboard data. SQL error {Number}", ex.Number);
+            _error = ex.Number switch
+            {
+                208 or 2812 => "The ScaleDatabase schema is incomplete. Publish the database project with its stored procedures.",
+                229 => "The app's database account needs permission to execute the ScaleDash stored procedures.",
+                _ => "The database is unavailable. The last displayed values may be stale."
+            };
+            _analytics = null;
+            _stations = _stations.Select(station => station with
+            {
+                Feed = Updates.Get(station.Options.Id),
+                Wait = new WaitEstimate(null, "Database unavailable")
+            }).ToArray();
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            _refresh.Release();
+        }
+    }
+
+    private async Task LoadViewAsync(CancellationToken ct)
+    {
+        if (View == "history")
+        {
+            _report = Store.IsConfigured ? await Store.ReportAsync(TelemetryOptions.UtcTime(_appliedFrom),
+                TelemetryOptions.UtcTime(_appliedThrough.AddDays(1)), _appliedStation, ct) : null;
+        }
+        else
+        {
+            var now = Clock.GetUtcNow().UtcDateTime;
+            var stations = new List<StationDisplay>();
+            foreach (var station in Options.Stations)
+            {
+                var feed = Updates.Get(station.Id);
+                var trips = Store.IsConfigured ? await Store.RecentAsync(station.Id, ct) : [];
+                var queue = Store.IsConfigured ? await Store.LatestQueueAsync(station.Id, ct) : null;
+                stations.Add(new(station, feed, trips.FirstOrDefault(), queue,
+                    WaitEstimate.Calculate(trips, queue, feed, station, Options, now), LastTripInterval(trips)));
+            }
+            _stations = stations.ToArray();
+            if (View != "queue" && Store.IsConfigured)
+            {
+                var selected = _analyticsStation;
+                var analytics = await Store.LiveAnalyticsAsync(now, selected, ct);
+                if (selected == _analyticsStation)
+                    _analytics = analytics;
+                _weighments = await Store.RecentWeighmentsAsync(ct);
+            }
+        }
+
+        _error = null;
+    }
+
+    private static TimeSpan? LastTripInterval(IReadOnlyList<TripRow> trips)
+    {
+        if (trips.Count < 2)
+            return null;
+        var latest = trips[0];
+        var previous = trips[1];
+        return latest.IndicatorId == previous.IndicatorId && latest.Boot == previous.Boot &&
+            latest.Sequence - previous.Sequence == 1 && latest.EndAtUtc > previous.EndAtUtc
+            ? latest.EndAtUtc - previous.EndAtUtc
+            : null;
+    }
+
+    private string StationName(string stationId) =>
+        Options.Stations.FirstOrDefault(station => station.Id == stationId)?.Name ?? stationId;
+
+    private static string Format(DateTime? time) => time is { } value
+        ? TelemetryOptions.SiteTime(value).ToString("dd MMM HH:mm:ss")
+        : "Unavailable";
+
+    private string RecordAge(DateTime? timestamp)
+    {
+        if (timestamp is null)
+            return "";
+        var elapsed = Clock.GetUtcNow().UtcDateTime - timestamp.Value;
+        return elapsed.TotalMinutes < 1 ? "(under a minute ago)" : $"({elapsed.TotalMinutes:N0} min ago)";
+    }
+
+    private static string IntervalLabel(WaitEstimate estimate) => estimate.TypicalIntervalMinutes is { } interval
+        ? $"{interval:N1} min"
+        : "Unavailable";
+
+    private static string WaitLabel(WaitEstimate estimate) => estimate.MinimumMinutes is { } min
+        ? $"{min}–{estimate.MaximumMinutes} min"
+        : $"Unavailable · {estimate.Status}";
+
+    public async ValueTask DisposeAsync()
+    {
+        Updates.Changed -= ScheduleRefresh;
+        await _lifetime.CancelAsync();
+        if (_timer is not null)
+            await _timer;
+    }
+}

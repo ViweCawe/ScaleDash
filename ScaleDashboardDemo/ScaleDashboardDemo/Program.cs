@@ -1,44 +1,58 @@
+using System.Net;
 using MudBlazor.Services;
-using ScaleDashboardDemo.Client.Pages;
 using ScaleDashboardDemo.Components;
+using ScaleDashboardDemo.Hubs;
+using ScaleDashboardDemo.Telemetry;
 
 var builder = WebApplication.CreateBuilder(args);
-
-// Add services to the container.
-builder.Services.AddRazorComponents()
-    .AddInteractiveServerComponents()
-    .AddInteractiveWebAssemblyComponents();
+builder.Services.AddWindowsService(options => options.ServiceName = "ScaleDash");
+builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 builder.Services.AddMudServices();
-var apiUrl = builder.Configuration["DashboardApiUrl"] ?? "https://localhost:7098";
-builder.Services.AddHttpClient("DashboardApi", client =>
-{
-    client.BaseAddress = new Uri(apiUrl);
-});
-//
-builder.Services.AddScoped(sp => sp.GetRequiredService<IHttpClientFactory>().CreateClient("DashboardApi"));
+builder.Services.AddOptions<TelemetryOptions>()
+    .BindConfiguration("Telemetry")
+    .Validate(options => options.IsValid(), "Configure one Top and one Lower station with distinct indicator identities and valid ports. Simulation needs blank indicator hosts and a cycle between 6 and 60 seconds.")
+    .ValidateOnStart();
+builder.Services.AddOptions<TelemetryOptions>()
+    .Validate<TelemetryStore>((options, store) => !options.Simulation.Enabled || store.IsSimulationDatabase,
+        "Simulation requires ConnectionStrings:ScaleDatabase to target the ScaleDashDemo database.");
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<TelemetryStore>();
+builder.Services.AddSingleton<DashboardUpdateService>();
+builder.Services.AddSingleton<TelemetryIngestion>();
+builder.Services.AddHostedService<ScaleTcpWorker>();
+builder.Services.AddHostedService<ScaleSimulator>();
 
 var app = builder.Build();
 
-// Configure the HTTP request pipeline.
-if (app.Environment.IsDevelopment()) 
+app.Use(async (context, next) =>
 {
-    app.UseWebAssemblyDebugging();
-}
-else
-{
+    var request = context.Request;
+    var address = context.Connection.RemoteIpAddress;
+    if (address?.IsIPv4MappedToIPv6 == true)
+        address = address.MapToIPv4();
+
+    var origin = request.Headers.Origin;
+    var localHost = request.Host.Host is "localhost" or "127.0.0.1" or "[::1]";
+    var validOrigin = origin.Count == 0 ||
+        origin.Count == 1 && string.Equals(origin[0], $"{request.Scheme}://{request.Host}",
+            StringComparison.OrdinalIgnoreCase);
+    if (address is null || !IPAddress.IsLoopback(address) || !localHost || !validOrigin)
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        return;
+    }
+
+    await next(context);
+});
+
+if (!app.Environment.IsDevelopment())
     app.UseExceptionHandler("/Error", createScopeForErrors: true);
-    // The default HSTS value is 30 days. You may want to change this for production scenarios, see https://aka.ms/aspnetcore-hsts.
-    app.UseHsts();
-}
+
 app.UseStatusCodePagesWithReExecute("/not-found", createScopeForStatusCodePages: true);
-app.UseHttpsRedirection();
-
 app.UseAntiforgery();
-
 app.MapStaticAssets();
 app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode()
-    .AddInteractiveWebAssemblyRenderMode()
-    .AddAdditionalAssemblies(typeof(ScaleDashboardDemo.Client._Imports).Assembly);
+    .AddAdditionalAssemblies(typeof(ScaleDashboardDemo.Client.Pages.NotFound).Assembly);
 
 app.Run();

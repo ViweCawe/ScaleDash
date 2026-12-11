@@ -1,0 +1,123 @@
+@using MudBlazor.Charts
+@using ScaleDashboardDemo.Telemetry
+
+<MudPaper Outlined Class="pa-4 mt-5">
+    <MudStack Row Wrap="Wrap.Wrap" Justify="Justify.SpaceBetween" AlignItems="AlignItems.Center" Class="mb-4">
+        <MudText Typo="Typo.h5">Trip analytics</MudText>
+        <label>
+            KPI and bar chart station
+            <select class="form-select" value="@StationId" @onchange="SelectStationAsync">
+                @foreach (var station in Stations)
+                {
+                    <option value="@station.Id">@station.Name</option>
+                }
+            </select>
+        </label>
+    </MudStack>
+
+    @if (Snapshot is { } analytics)
+    {
+        <MudText Typo="Typo.body2" Class="mb-2">Previous 60 minutes</MudText>
+        <MudGrid Class="mb-2">
+            <MudItem xs="12" sm="4">
+                <MudPaper Outlined Class="pa-3">
+                    <MudText Typo="Typo.body2">Trips per hour</MudText>
+                    <MudText Typo="Typo.h4" data-metric="trips-hour">@analytics.LastHour.TripCount</MudText>
+                </MudPaper>
+            </MudItem>
+            <MudItem xs="12" sm="4">
+                <MudPaper Outlined Class="pa-3">
+                    <MudText Typo="Typo.body2">Average people per trip</MudText>
+                    <MudText Typo="Typo.h4" data-metric="people-trip">@Average(analytics.LastHour.People, analytics.LastHour.TripCount)</MudText>
+                </MudPaper>
+            </MudItem>
+            <MudItem xs="12" sm="4">
+                <MudPaper Outlined Class="pa-3">
+                    <MudText Typo="Typo.body2">Average kg per trip</MudText>
+                    <MudText Typo="Typo.h4" data-metric="kg-trip">@Average(analytics.LastHour.Kg, analytics.LastHour.TripCount)</MudText>
+                </MudPaper>
+            </MudItem>
+        </MudGrid>
+
+        <MudGrid>
+            <MudItem xs="12" md="6">
+                <MudPaper Outlined Class="pa-4" Style="height: 100%">
+                    <MudText Typo="Typo.h6">Trips by hour</MudText>
+                    <MudText Typo="Typo.body2">Site time · current hour is partial</MudText>
+                    @if (analytics.Hours.Count > 0)
+                    {
+                        <MudChart ChartType="ChartType.Bar" ChartSeries="_hourSeries" ChartLabels="_hourLabels"
+                                  Width="100%" Height="260px" />
+                    }
+                    else
+                    {
+                        <MudText Class="mt-4">No completed trips in the last eight clock hours.</MudText>
+                    }
+                </MudPaper>
+            </MudItem>
+            <MudItem xs="12" md="6">
+                <MudPaper Outlined Class="pa-4" Style="height: 100%">
+                    <MudText Typo="Typo.h6">Cabin weight per trip</MudText>
+                    <MudText Typo="Typo.body2">Top and Lower Station · recorded car end, site time</MudText>
+                    @if (analytics.Trips.Count > 0)
+                    {
+                        <MudChart ChartType="ChartType.Timeseries" ChartSeries="_tripSeries"
+                                  ChartOptions="_lineOptions" Width="100%" Height="260px" />
+                    }
+                    else
+                    {
+                        <MudText Class="mt-4">No per-trip measurements in this period.</MudText>
+                    }
+                </MudPaper>
+            </MudItem>
+        </MudGrid>
+    }
+    else
+    {
+        <MudText>Trip analytics unavailable.</MudText>
+    }
+</MudPaper>
+
+@code {
+    [Parameter] public LiveTripAnalytics? Snapshot { get; set; }
+    [Parameter] public IReadOnlyList<StationOptions> Stations { get; set; } = [];
+    [Parameter] public string StationId { get; set; } = "";
+    [Parameter] public EventCallback<string> StationIdChanged { get; set; }
+
+    private readonly TimeSeriesChartOptions _lineOptions = new()
+    {
+        ShowDataMarkers = true, TimeLabelFormat = "HH:mm:ss", TooltipTimeLabelFormat = "dd MMM HH:mm:ss",
+        YAxisTitle = "kg"
+    };
+    private List<ChartSeries<double>> _hourSeries = [];
+    private string[] _hourLabels = [];
+    private List<ChartSeries<double>> _tripSeries = [];
+
+    protected override void OnParametersSet()
+    {
+        if (Snapshot is not { } analytics)
+            return;
+
+        var hours = Enumerable.Range(0, LiveTripAnalytics.DisplayHours).ToArray();
+        var counts = analytics.Hours.ToDictionary(hour => hour.HourOffset, hour => hour.TripCount);
+        _hourSeries = [new() { Name = "Completed trips", Data = hours.Select(hour => (double)counts.GetValueOrDefault(hour)).ToList() }];
+        _hourLabels = hours.Select(hour => TelemetryOptions.SiteTime(analytics.FirstHourUtc.AddHours(hour)).ToString("HH:mm")).ToArray();
+        _tripSeries = Stations.Select(station => new ChartSeries<double>
+        {
+            Name = station.Name,
+            TooltipYValueFormat = "N1",
+            Data = new ChartData<double>(analytics.Trips.Where(trip => trip.StationId == station.Id)
+                .Select(trip => new ChartPoint<double>(DateTime.SpecifyKind(TelemetryOptions.SiteTime(trip.EndAtUtc), DateTimeKind.Unspecified), (double)trip.Kg))
+                .ToArray())
+        }).ToList();
+        if (analytics.Trips.Count > 0)
+        {
+            var span = analytics.Trips[^1].EndAtUtc - analytics.Trips[0].EndAtUtc;
+            _lineOptions.TimeLabelSpacing = TimeSpan.FromSeconds(Math.Max(1, Math.Ceiling(span.TotalSeconds / 6)));
+        }
+    }
+
+    private Task SelectStationAsync(ChangeEventArgs args) => StationIdChanged.InvokeAsync(args.Value?.ToString() ?? "");
+
+    private static string Average(decimal total, long count) => count == 0 ? "—" : (total / count).ToString("N1");
+}
