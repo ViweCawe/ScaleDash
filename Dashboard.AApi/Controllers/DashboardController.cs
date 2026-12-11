@@ -22,5 +22,12 @@ namespace Dashboard.AApi.Controllers
             var result = await _service.GetUserDashboardCardsAsync(userId);
             return Ok(result);
         }
+
+        [HttpPost("UpdateUserDashboard/{userId}")]
+        public async Task<IActionResult> UpdateUserDashboard(int userId, [FromBody] List<int> cardIds)
+        {
+            await _service.UpdateUserDashboard(userId, cardIds);
+            return Ok();
+        }
     }
 }

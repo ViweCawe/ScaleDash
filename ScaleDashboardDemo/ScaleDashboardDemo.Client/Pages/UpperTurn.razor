@@ -1,4 +1,8 @@
 ﻿@using MudBlazor.Charts;
+@using BlazorDashboard.Shared.DTO
+@using Microsoft.AspNetCore.SignalR.Client
+@inject NavigationManager Navigation
+@implements IAsyncDisposable
 
 <MudChart ChartType="ChartType.Line" ChartSeries="_series" ChartLabels="@_AxisLabels"
           ChartOptions="@_options" Width="100%" Height="100%" MatchBoundsToSize="true" />
@@ -6,7 +10,8 @@
 <h3>Scale Loading Per Turn stile</h3>
 
 @code {
-
+    private HubConnection? _hubConnection;
+    private DashboardDataDTO? _dashboardData;
     List<ChartSeries<double>> _series = new List<ChartSeries<double>>()
     {
         new ChartSeries<double>
@@ -36,4 +41,18 @@
         YAxisTitle = "Boarding Count",
         ShowDataMarkers = true,
     };
+
+    protected override async Task OnInitializedAsync()
+    {
+        _hubConnection = new HubConnectionBuilder()
+            .WithUrl(Navigation.ToAbsoluteUri("/dashboardHub"))
+            .Build();
+        _hubConnection.On<DashboardDataDTO>("ReceiveDashboardData", (data) =>
+        {
+            _dashboardData = data;
+            UpdateChartData();
+            InvokeAsync(StateHasChanged);
+        });
+        await _hubConnection.StartAsync();
+    }
 }

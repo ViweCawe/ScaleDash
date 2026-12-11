@@ -1,0 +1,1680 @@
+From 59011b3ca16d558aa5e42967b6c3006605809031 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 12:44:19 +0200
+Subject: [PATCH 1/2] Implement local ZM510 telemetry and Blazor operations
+
+---
+ Dashboard.AApi/Program.cs                     |  34 +-
+ Dashboard.AApi/appsettings.json               |   2 +-
+ README.md                                     |  29 ++
+ .../Layout/MainLayout.razor                   |   4 +-
+ .../Layout/NavMenu.razor                      |  14 +-
+ .../Layout/ReconnectModal.razor               |   2 +-
+ ...shboard.razor => DashboardPrototype.razor} |   1 -
+ .../Pages/Home.razor                          |   7 -
+ .../ScaleDashboardDemo.Client/Program.cs      |  18 -
+ .../ScaleDashboardDemo.Client/Routes.razor    |   6 -
+ .../ScaleDashboardDemo.Client.csproj          |  14 +-
+ .../wwwroot/appsettings.Development.json      |   8 -
+ .../wwwroot/appsettings.json                  |   8 -
+ .../ScaleDashboardDemo/Components/App.razor   |   7 +-
+ .../Components/Pages/Operations.razor         | 353 ++++++++++++++++++
+ .../Components/Routes.razor                   |   6 +
+ .../ScaleDashboardDemo/Hubs/DashboardHub.cs   |   6 -
+ .../Hubs/DashboardUpdateService.cs            |  23 +-
+ .../ScaleDashboardDemo/Program.cs             |  63 ++--
+ .../Properties/launchSettings.json            |  38 +-
+ .../ScaleDashboardDemo.csproj                 |   4 +-
+ .../Telemetry/CrlfBuffer.cs                   |  29 ++
+ .../Telemetry/ScaleTcpWorker.cs               | 140 +++++++
+ .../Telemetry/StatisticsFrame.cs              |  82 ++++
+ .../Telemetry/TelemetryOptions.cs             |  41 ++
+ .../Telemetry/TelemetryStore.cs               | 178 +++++++++
+ .../Telemetry/WaitEstimate.cs                 |  60 +++
+ .../ScaleDashboardDemo/appsettings.json       |  10 +-
+ ScaleDatabase/ScaleDatabase.sqlproj           |   6 +-
+ ScaleDatabase/dbo/Tables/IndicatorFrames.sql  |  12 +
+ ScaleDatabase/dbo/Tables/IndicatorRecords.sql |  16 +
+ .../dbo/Tables/QueueObservations.sql          |  11 +
+ ScaleDatabase/dbo/Tables/TramTrips.sql        |  30 ++
+ 33 files changed, 1106 insertions(+), 156 deletions(-)
+ create mode 100644 README.md
+ rename ScaleDashboardDemo/ScaleDashboardDemo.Client/Pages/{Dashboard.razor => DashboardPrototype.razor} (99%)
+ delete mode 100644 ScaleDashboardDemo/ScaleDashboardDemo.Client/Pages/Home.razor
+ delete mode 100644 ScaleDashboardDemo/ScaleDashboardDemo.Client/Program.cs
+ delete mode 100644 ScaleDashboardDemo/ScaleDashboardDemo.Client/Routes.razor
+ delete mode 100644 ScaleDashboardDemo/ScaleDashboardDemo.Client/wwwroot/appsettings.Development.json
+ delete mode 100644 ScaleDashboardDemo/ScaleDashboardDemo.Client/wwwroot/appsettings.json
+ create mode 100644 ScaleDashboardDemo/ScaleDashboardDemo/Components/Pages/Operations.razor
+ create mode 100644 ScaleDashboardDemo/ScaleDashboardDemo/Components/Routes.razor
+ delete mode 100644 ScaleDashboardDemo/ScaleDashboardDemo/Hubs/DashboardHub.cs
+ create mode 100644 ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/CrlfBuffer.cs
+ create mode 100644 ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/ScaleTcpWorker.cs
+ create mode 100644 ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/StatisticsFrame.cs
+ create mode 100644 ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/TelemetryOptions.cs
+ create mode 100644 ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/TelemetryStore.cs
+ create mode 100644 ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/WaitEstimate.cs
+ create mode 100644 ScaleDatabase/dbo/Tables/IndicatorFrames.sql
+ create mode 100644 ScaleDatabase/dbo/Tables/IndicatorRecords.sql
+ create mode 100644 ScaleDatabase/dbo/Tables/QueueObservations.sql
+ create mode 100644 ScaleDatabase/dbo/Tables/TramTrips.sql
+
+diff --git a/Dashboard.AApi/Program.cs b/Dashboard.AApi/Program.cs
+index fc88395..bb44978 100644
+--- a/Dashboard.AApi/Program.cs
++++ b/Dashboard.AApi/Program.cs
+@@ -1,36 +1,30 @@
++using System.Net;
+ using Dashboard.AApi.Services;
+ 
+ var builder = WebApplication.CreateBuilder(args);
+-
+-// Add services to the container.
+-
+ builder.Services.AddControllers();
+-// Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
+ builder.Services.AddOpenApi();
+ builder.Services.AddScoped<IDashboardService, DashboardService>();
+-// Add CORS policy to allow requests from the Blazor client
+-builder.Services.AddCors(options =>
++
++var app = builder.Build();
++app.Use(async (context, next) =>
+ {
+-    options.AddPolicy("AllowBlazorClient", policy =>
++    var address = context.Connection.RemoteIpAddress;
++    if (address?.IsIPv4MappedToIPv6 == true)
++        address = address.MapToIPv4();
++    if (address is null || !IPAddress.IsLoopback(address) ||
++        context.Request.Host.Host is not ("localhost" or "127.0.0.1" or "[::1]"))
+     {
+-        policy.WithOrigins("https://localhost:7098")
+-              .AllowAnyHeader()
+-              .AllowAnyMethod();
+-    });
+-});
++        context.Response.StatusCode = StatusCodes.Status403Forbidden;
++        return;
++    }
+ 
+-var app = builder.Build();
++    await next(context);
++});
+ 
+-// Configure the HTTP request pipeline.
+ if (app.Environment.IsDevelopment())
+-{
+     app.MapOpenApi();
+-}
+ 
+ app.UseHttpsRedirection();
+-
+-app.UseAuthorization();
+-
+ app.MapControllers();
+-
+ app.Run();
+diff --git a/Dashboard.AApi/appsettings.json b/Dashboard.AApi/appsettings.json
+index 10f68b8..757d842 100644
+--- a/Dashboard.AApi/appsettings.json
++++ b/Dashboard.AApi/appsettings.json
+@@ -5,5 +5,5 @@
+       "Microsoft.AspNetCore": "Warning"
+     }
+   },
+-  "AllowedHosts": "*"
++  "AllowedHosts": "localhost;127.0.0.1;[::1]"
+ }
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..1f6c5e5
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,29 @@
++# ScaleDash
++
++ScaleDash collects completed-car records from the Top and Lower Weighcomm ZM510 Statistics feeds. The Blazor Interactive Server app runs the collector and the three dashboard views on the same Windows PC. A trip appears after the indicator sends its completed-car record on BEGIN and SQL Server commits it.
++
++## Run Phase 1 locally
++
++1. Create a SQL Server database named `ScaleDash`. Publish `ScaleDatabase/ScaleDatabase.sqlproj` using Visual Studio with SSDT, or run the scripts in `ScaleDatabase/dbo/Tables` in this order: IndicatorFrames, IndicatorRecords, TramTrips, QueueObservations.
++2. Set the database and commissioned endpoint addresses outside source control. For example, from PowerShell at the solution root:
++
++   ```powershell
++   $env:ConnectionStrings__ScaleDatabase = 'Server=localhost;Database=ScaleDash;Integrated Security=True;Encrypt=True'
++   $env:Telemetry__Stations__0__Host = 'top-indicator-ip-or-hostname'
++   $env:Telemetry__Stations__1__Host = 'lower-indicator-ip-or-hostname'
++   dotnet run --project ScaleDashboardDemo/ScaleDashboardDemo --launch-profile http
++   ```
++
++   The default indicator port is 5. Set `Telemetry__Stations__0__Port` or `Telemetry__Stations__1__Port` if commissioning uses different ports. Keep each configured indicator ID stable across IP changes. Give replacements a new ID. Use a trusted SQL Server certificate for the encrypted connection.
++
++3. Open `http://localhost:5259`. **Live operations** shows the latest committed trip per station. **Trip history** filters by local dates and station. **Queue and wait** records manual counts and running/paused status, and shows a provisional estimate when the connection, recent trips and the queue observation are fresh.
++
++Only the Blazor host is needed in operation. The separate `Dashboard.AApi` project is a local prototype. Phase 1 uses the indicator's reported passenger count and weight capacity. BEGIN is the recorded end of a car's counting period. Confirm its relationship to physical departure before using the provisional waiting-time estimate in operations.
++
++## Windows service and local access
++
++Publish the Blazor host for Windows, register the published executable as the **ScaleDash** Windows Service with automatic startup, and provision the configuration for the service account. Interactive-shell environment variables only apply to processes launched from that shell. Grant the service account only the SELECT, INSERT and UPDATE permissions it needs on the telemetry tables. Use a deployment account to apply the SQL schema. Keep the PC awake during operating hours and check automatic restart and both station reconnects on the commissioned PC.
++
++The dashboard accepts loopback traffic and same-origin browser sessions. Access is based on access to the local PC, with no individual dashboard accounts. The TCP feed is receive-only and carries unauthenticated plaintext, so use the designated equipment network and validate station IPs with Weighcomm. The app records bounded raw frames and logs malformed input, unknown record types, sequence gaps and indicator restarts. Completed trips missed during downtime cannot be replayed by the indicator.
++
++Validate Top/Lower cycle matching with operations before pairing trips. Camera-based counts are a separate Phase 2 integration.
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Layout/MainLayout.razor b/ScaleDashboardDemo/ScaleDashboardDemo.Client/Layout/MainLayout.razor
+index e46699d..172aa5c 100644
+--- a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Layout/MainLayout.razor
++++ b/ScaleDashboardDemo/ScaleDashboardDemo.Client/Layout/MainLayout.razor
+@@ -1,4 +1,4 @@
+-﻿@inherits LayoutComponentBase
++@inherits LayoutComponentBase
+ 
+ <MudThemeProvider IsDarkMode =" true" />
+ <MudPopoverProvider />
+@@ -10,7 +10,7 @@
+         <MudIconButton Icon="@Icons.Material.Filled.Menu" Color="Color.Inherit" Edge="Edge.Start" 
+                     OnClick="@((e) => DrawerToggle())" />
+         <MudIconButton Icon="@Icons.Material.Filled.Home" Color="Color.Inherit" Href="/"/>
+-        My Application
++        Cable Car Operations
+     </MudAppBar>
+ 
+     <MudDrawer @bind-Open="@_drawerOpen">
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Layout/NavMenu.razor b/ScaleDashboardDemo/ScaleDashboardDemo.Client/Layout/NavMenu.razor
+index 2a96d20..c38b988 100644
+--- a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Layout/NavMenu.razor
++++ b/ScaleDashboardDemo/ScaleDashboardDemo.Client/Layout/NavMenu.razor
+@@ -1,9 +1,5 @@
+-﻿<MudNavMenu>
+-    <MudNavLink Href="/dashboard" Match="NavLinkMatch.All">Dashboard</MudNavLink>
+-    <MudNavLink Href="/servers" Match="NavLinkMatch.Prefix">Servers</MudNavLink>
+-    <MudNavGroup Title="Settings" Expanded="true">
+-        <MudNavLink Href="/users" Match="NavLinkMatch.Prefix">Users</MudNavLink>
+-        <MudNavLink Href="/security" Match="NavLinkMatch.Prefix">Security</MudNavLink>
+-    </MudNavGroup>
+-    <MudNavLink Href="/about" Match="NavLinkMatch.Prefix">About</MudNavLink>
+-</MudNavMenu>
+\ No newline at end of file
++<MudNavMenu>
++    <MudNavLink Href="/dashboard" Match="NavLinkMatch.All">Live operations</MudNavLink>
++    <MudNavLink Href="/dashboard/history">Trip history</MudNavLink>
++    <MudNavLink Href="/dashboard/queue">Queue and wait</MudNavLink>
++</MudNavMenu>
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Layout/ReconnectModal.razor b/ScaleDashboardDemo/ScaleDashboardDemo.Client/Layout/ReconnectModal.razor
+index 7dbfd09..1c28186 100644
+--- a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Layout/ReconnectModal.razor
++++ b/ScaleDashboardDemo/ScaleDashboardDemo.Client/Layout/ReconnectModal.razor
+@@ -1,4 +1,4 @@
+-﻿<script type="module" src="@Assets["Layout/ReconnectModal.razor.js"]"></script>
++<script type="module" src="@Assets["_content/ScaleDashboardDemo.Client/Layout/ReconnectModal.razor.js"]"></script>
+ 
+ <dialog id="components-reconnect-modal" data-nosnippet>
+     <div class="components-reconnect-container">
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Pages/Dashboard.razor b/ScaleDashboardDemo/ScaleDashboardDemo.Client/Pages/DashboardPrototype.razor
+similarity index 99%
+rename from ScaleDashboardDemo/ScaleDashboardDemo.Client/Pages/Dashboard.razor
+rename to ScaleDashboardDemo/ScaleDashboardDemo.Client/Pages/DashboardPrototype.razor
+index 11b01dd..ecccd52 100644
+--- a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Pages/Dashboard.razor
++++ b/ScaleDashboardDemo/ScaleDashboardDemo.Client/Pages/DashboardPrototype.razor
+@@ -1,4 +1,3 @@
+-﻿@page "/dashboard"
+ @using BlazorDashboard.Shared.DTO
+ @inject HttpClient _Http
+ @inject ISnackbar Snackbar
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Pages/Home.razor b/ScaleDashboardDemo/ScaleDashboardDemo.Client/Pages/Home.razor
+deleted file mode 100644
+index 9001e0b..0000000
+--- a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Pages/Home.razor
++++ /dev/null
+@@ -1,7 +0,0 @@
+-﻿@page "/"
+-
+-<PageTitle>Home</PageTitle>
+-
+-<h1>Hello, world!</h1>
+-
+-Welcome to your new app.
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Program.cs b/ScaleDashboardDemo/ScaleDashboardDemo.Client/Program.cs
+deleted file mode 100644
+index f8323a6..0000000
+--- a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Program.cs
++++ /dev/null
+@@ -1,18 +0,0 @@
+-using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
+-using MudBlazor.Services;
+-
+-internal class Program
+-{
+-    private static async Task Main(string[] args)
+-    {
+-        var builder = WebAssemblyHostBuilder.CreateDefault(args);
+-
+-        builder.Services.AddMudServices();
+-
+-        builder.Services.AddScoped(sp => new HttpClient
+-        {
+-            BaseAddress = new Uri(builder.Configuration["DashboardApiUrl"] ?? "http://localhost:7098")
+-        });
+-        await builder.Build().RunAsync();
+-    }
+-}
+\ No newline at end of file
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Routes.razor b/ScaleDashboardDemo/ScaleDashboardDemo.Client/Routes.razor
+deleted file mode 100644
+index 105855d..0000000
+--- a/ScaleDashboardDemo/ScaleDashboardDemo.Client/Routes.razor
++++ /dev/null
+@@ -1,6 +0,0 @@
+-﻿<Router AppAssembly="typeof(Program).Assembly" NotFoundPage="typeof(Pages.NotFound)">
+-    <Found Context="routeData">
+-        <RouteView RouteData="routeData" DefaultLayout="typeof(Layout.MainLayout)" />
+-        <FocusOnNavigate RouteData="routeData" Selector="h1" />
+-    </Found>
+-</Router>
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo.Client/ScaleDashboardDemo.Client.csproj b/ScaleDashboardDemo/ScaleDashboardDemo.Client/ScaleDashboardDemo.Client.csproj
+index 4f54114..5cbaf3f 100644
+--- a/ScaleDashboardDemo/ScaleDashboardDemo.Client/ScaleDashboardDemo.Client.csproj
++++ b/ScaleDashboardDemo/ScaleDashboardDemo.Client/ScaleDashboardDemo.Client.csproj
+@@ -1,22 +1,12 @@
+-<Project Sdk="Microsoft.NET.Sdk.BlazorWebAssembly">
+-
++<Project Sdk="Microsoft.NET.Sdk.Razor">
+   <PropertyGroup>
+     <TargetFramework>net10.0</TargetFramework>
+     <ImplicitUsings>enable</ImplicitUsings>
+     <Nullable>enable</Nullable>
+-    <NoDefaultLaunchSettingsFile>true</NoDefaultLaunchSettingsFile>
+-    <StaticWebAssetProjectMode>Default</StaticWebAssetProjectMode>
+-    <BlazorDisableThrowNavigationException>true</BlazorDisableThrowNavigationException>
+   </PropertyGroup>
+-
+   <ItemGroup>
+-    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly" Version="11.0.1" />
+-    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="11.0.1" />
++    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+     <PackageReference Include="MudBlazor" Version="9.15.0" />
+-  </ItemGroup>
+-
+-  <ItemGroup>
+     <ProjectReference Include="..\..\DashboartdCardDTO\BlazorDashboard.Shared.csproj" />
+   </ItemGroup>
+-
+ </Project>
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo.Client/wwwroot/appsettings.Development.json b/ScaleDashboardDemo/ScaleDashboardDemo.Client/wwwroot/appsettings.Development.json
+deleted file mode 100644
+index 0c208ae..0000000
+--- a/ScaleDashboardDemo/ScaleDashboardDemo.Client/wwwroot/appsettings.Development.json
++++ /dev/null
+@@ -1,8 +0,0 @@
+-{
+-  "Logging": {
+-    "LogLevel": {
+-      "Default": "Information",
+-      "Microsoft.AspNetCore": "Warning"
+-    }
+-  }
+-}
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo.Client/wwwroot/appsettings.json b/ScaleDashboardDemo/ScaleDashboardDemo.Client/wwwroot/appsettings.json
+deleted file mode 100644
+index 0c208ae..0000000
+--- a/ScaleDashboardDemo/ScaleDashboardDemo.Client/wwwroot/appsettings.json
++++ /dev/null
+@@ -1,8 +0,0 @@
+-{
+-  "Logging": {
+-    "LogLevel": {
+-      "Default": "Information",
+-      "Microsoft.AspNetCore": "Warning"
+-    }
+-  }
+-}
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Components/App.razor b/ScaleDashboardDemo/ScaleDashboardDemo/Components/App.razor
+index d19b5a8..a846002 100644
+--- a/ScaleDashboardDemo/ScaleDashboardDemo/Components/App.razor
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/Components/App.razor
+@@ -1,4 +1,4 @@
+-﻿<!DOCTYPE html>
++<!DOCTYPE html>
+ <html lang="en">
+ 
+ <head>
+@@ -9,16 +9,15 @@
+     <link rel="stylesheet" href="@Assets["lib/bootstrap/dist/css/bootstrap.min.css"]" />
+     <link rel="stylesheet" href="@Assets["app.css"]" />
+     <link rel="stylesheet" href="@Assets["ScaleDashboardDemo.styles.css"]" />
+-    <link href="https://fonts.googleapis.com/css2?family=Roboto:ital,wght@0,100..900;1,100..900&display=swap" rel="stylesheet" />
+     <link href="@Assets["_content/MudBlazor/MudBlazor.min.css"]" rel="stylesheet" />
+ 
+     <ImportMap />
+     <link rel="icon" type="image/png" href="favicon.png" />
+-    <HeadOutlet @rendermode="InteractiveAuto" />
++    <HeadOutlet @rendermode="InteractiveServer" />
+ </head>
+ 
+ <body>
+-    <Routes @rendermode="InteractiveAuto" />
++    <Routes @rendermode="InteractiveServer" />
+     <ReconnectModal />
+     <script src="@Assets["_framework/blazor.web.js"]"></script>
+     <script src="@Assets["_content/MudBlazor/MudBlazor.min.js"]"></script>
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Components/Pages/Operations.razor b/ScaleDashboardDemo/ScaleDashboardDemo/Components/Pages/Operations.razor
+new file mode 100644
+index 0000000..dcf4cb2
+--- /dev/null
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/Components/Pages/Operations.razor
+@@ -0,0 +1,353 @@
++@page "/"
++@page "/dashboard/{View?}"
++@implements IAsyncDisposable
++@using Microsoft.Data.SqlClient
++@using Microsoft.Extensions.Options
++@using ScaleDashboardDemo.Hubs
++@using ScaleDashboardDemo.Telemetry
++@inject TelemetryStore Store
++@inject DashboardUpdateService Updates
++@inject IOptions<TelemetryOptions> Configuration
++@inject TimeProvider Clock
++@inject ILogger<Operations> Logger
++
++<PageTitle>@Title | ScaleDash</PageTitle>
++
++<MudContainer MaxWidth="MaxWidth.Large" Class="py-6">
++    <h1>@Title</h1>
++
++    @if (!Store.IsConfigured)
++    {
++        <MudAlert Severity="Severity.Info" Class="my-4">Configure the ScaleDatabase connection to load and save trip data.</MudAlert>
++    }
++    else if (_error is not null)
++    {
++        <MudAlert Severity="Severity.Error" Class="my-4">@_error</MudAlert>
++    }
++
++    @if (View == "history")
++    {
++        <MudStack Row Wrap="Wrap.Wrap" Class="my-4">
++            <label>Station
++                <select class="form-select" @bind="_historyStation">
++                    <option value="">All stations</option>
++                    @foreach (var station in Options.Stations)
++                    {
++                        <option value="@station.Id">@station.Name</option>
++                    }
++                </select>
++            </label>
++            <label>From <input class="form-control" type="date" @bind="_from" /></label>
++            <label>Through <input class="form-control" type="date" @bind="_through" /></label>
++            <MudButton Variant="Variant.Filled" Color="Color.Primary" Disabled="@(!Store.IsConfigured)"
++                       OnClick="ApplyFilterAsync">Apply dates</MudButton>
++        </MudStack>
++        @if (_report is { } report)
++        {
++            <MudText Class="mb-3">@report.Totals.TripCount completed trips · @report.Totals.People passengers · @report.Totals.Kg.ToString("N1") kg</MudText>
++            <MudSimpleTable Dense Hover>
++                <thead><tr><th>Station</th><th>Recorded end</th><th>Passengers</th><th>Load</th><th>Capacity</th><th>Feed status</th></tr></thead>
++                <tbody>
++                    @foreach (var row in report.Rows)
++                    {
++                        <tr>
++                            <td>@StationName(row.StationId)</td>
++                            <td>@Format(row.EndAtUtc)</td>
++                            <td>@row.People / @row.MaxPeople</td>
++                            <td>@row.Kg.ToString("N1") kg</td>
++                            <td>@row.MaxKg.ToString("N1") kg</td>
++                            <td>@(row.Partial ? "Partial summary" : "Complete")</td>
++                        </tr>
++                    }
++                </tbody>
++            </MudSimpleTable>
++            @if (report.Rows.Count == 0)
++            {
++                <MudText>No completed trips in this date range.</MudText>
++            }
++            else if (report.Totals.TripCount > report.Rows.Count)
++            {
++                <MudText Class="mt-2">Showing the latest @report.Rows.Count trips in this range.</MudText>
++            }
++        }
++    }
++    else if (View == "queue")
++    {
++        <MudStack Row Wrap="Wrap.Wrap" Class="my-4">
++            <label>Station
++                <select class="form-select" @bind="_queueStation">
++                    @foreach (var station in Options.Stations)
++                    {
++                        <option value="@station.Id">@station.Name</option>
++                    }
++                </select>
++            </label>
++            <label>People waiting <input class="form-control" type="number" min="0" max="@TelemetryOptions.MaximumQueuePeople" @bind="_peopleWaiting" /></label>
++            <label class="align-self-center"><input type="checkbox" @bind="_serviceRunning" /> Service running</label>
++            <MudButton Variant="Variant.Filled" Color="Color.Primary" OnClick="SaveQueueAsync"
++                       Disabled="@(!Store.IsConfigured || _saving)">Save observation</MudButton>
++        </MudStack>
++        @if (_queueMessage is not null)
++        {
++            <MudAlert Severity="@(_queueFailed ? Severity.Error : Severity.Success)" Class="my-4">@_queueMessage</MudAlert>
++        }
++        <MudGrid>
++            @foreach (var station in _stations)
++            {
++                <MudItem xs="12" md="6">
++                    <MudCard>
++                        <MudCardContent>
++                            <MudText Typo="Typo.h5">@station.Options.Name</MudText>
++                            <MudText>Typical departure interval · @IntervalLabel(station.Wait)</MudText>
++                            <MudText>Last queue count · @(station.Queue is { } queue ? $"{queue.PeopleWaiting} at {Format(queue.ObservedAtUtc)}" : "Unavailable")</MudText>
++                            <MudText>Estimated wait · @WaitLabel(station.Wait)</MudText>
++                        </MudCardContent>
++                    </MudCard>
++                </MudItem>
++            }
++        </MudGrid>
++    }
++    else
++    {
++        <MudText Class="mb-4">The indicator reports a completed load when the operator presses BEGIN.</MudText>
++        <MudGrid>
++            @foreach (var station in _stations)
++            {
++                <MudItem xs="12" md="6">
++                    <MudCard>
++                        <MudCardContent>
++                            <MudText Typo="Typo.h5">@station.Options.Name</MudText>
++                            <MudText>Feed · @station.Feed.State</MudText>
++                            <MudText>Last accepted record · @Format(station.Feed.LastAcceptedUtc) @RecordAge(station.Feed.LastAcceptedUtc)</MudText>
++                            @if (station.Trip is { } trip)
++                            {
++                                <MudText Class="mt-3" Typo="Typo.h4">@trip.Kg.ToString("N1") kg</MudText>
++                                <MudText>@trip.People passengers · @trip.PercentUsed.ToString("N1")% weight capacity used</MudText>
++                                <MudText>Limits · @trip.MaxKg.ToString("N1") kg / @trip.MaxPeople people</MudText>
++                                <MudText>Recorded car end · @Format(trip.EndAtUtc)</MudText>
++                                <MudText>Recorded counting period · @((trip.EndAtUtc - trip.StartAtUtc).TotalMinutes.ToString("N1")) min</MudText>
++                                @if (trip.Partial)
++                                {
++                                    <MudText>Partial feed summary</MudText>
++                                }
++                            }
++                            else
++                            {
++                                <MudText Class="mt-3">No completed load recorded.</MudText>
++                            }
++                            <MudText Class="mt-3">Typical departure interval · @IntervalLabel(station.Wait)</MudText>
++                            <MudText>Estimated wait · @WaitLabel(station.Wait)</MudText>
++                        </MudCardContent>
++                    </MudCard>
++                </MudItem>
++            }
++        </MudGrid>
++    }
++</MudContainer>
++
++@code {
++    [Parameter] public string? View { get; set; }
++
++    private sealed record StationDisplay(StationOptions Options, FeedStatus Feed, TripRow? Trip,
++        QueueObservation? Queue, WaitEstimate Wait);
++
++    private readonly CancellationTokenSource _lifetime = new();
++    private readonly SemaphoreSlim _refresh = new(1);
++    private Task? _timer;
++    private StationDisplay[] _stations = [];
++    private TripReport? _report;
++    private string? _error;
++    private string? _queueMessage;
++    private bool _queueFailed;
++    private bool _saving;
++    private bool _refreshPending;
++    private string _historyStation = "";
++    private string? _appliedStation;
++    private DateTime _from;
++    private DateTime _through;
++    private DateTime _appliedFrom;
++    private DateTime _appliedThrough;
++    private string _queueStation = "Top";
++    private int _peopleWaiting;
++    private bool _serviceRunning = true;
++    private TelemetryOptions Options => Configuration.Value;
++    private string Title => View switch { "history" => "Trip history", "queue" => "Queue and wait", _ => "Live operations" };
++
++    protected override void OnInitialized()
++    {
++        _through = TelemetryOptions.SiteTime(Clock.GetUtcNow().UtcDateTime).Date;
++        _from = _through;
++        _appliedFrom = _from;
++        _appliedThrough = _through;
++        _stations = Options.Stations.Select(station => new StationDisplay(station, Updates.Get(station.Id),
++            null, null, new WaitEstimate(null, "Awaiting trip data"))).ToArray();
++        Updates.Changed += ScheduleRefresh;
++        _timer = UpdateFreshnessAsync(_lifetime.Token);
++    }
++
++    protected override async Task OnParametersSetAsync() => await RefreshAsync();
++
++    private async Task ApplyFilterAsync()
++    {
++        if (_from.Year < 2000 || _through >= new DateTime(2200, 1, 1) || _from > _through)
++        {
++            _error = "Choose a valid start and end date.";
++            return;
++        }
++
++        _appliedFrom = _from;
++        _appliedThrough = _through;
++        _appliedStation = _historyStation.Length == 0 ? null : _historyStation;
++        await RefreshAsync();
++    }
++
++    private async Task SaveQueueAsync()
++    {
++        if (_peopleWaiting is < 0 or > TelemetryOptions.MaximumQueuePeople ||
++            !Options.Stations.Any(station => station.Id == _queueStation))
++        {
++            _queueFailed = true;
++            _queueMessage = "Choose a station and enter a valid queue count.";
++            return;
++        }
++
++        _saving = true;
++        try
++        {
++            await Store.RecordQueueAsync(_queueStation, Clock.GetUtcNow().UtcDateTime,
++                _peopleWaiting, _serviceRunning, _lifetime.Token);
++            _queueFailed = false;
++            _queueMessage = "Queue observation saved.";
++            Updates.Invalidate();
++        }
++        catch (SqlException ex)
++        {
++            Logger.LogWarning("Could not record queue observation. SQL error {Number}", ex.Number);
++            _queueFailed = true;
++            _queueMessage = "The queue observation could not be saved.";
++        }
++        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
++        {
++        }
++        finally
++        {
++            _saving = false;
++        }
++    }
++
++    private void ScheduleRefresh() => _ = InvokeAsync(async () =>
++    {
++        await RefreshAsync();
++        if (!_lifetime.IsCancellationRequested)
++            StateHasChanged();
++    });
++
++    private async Task UpdateFreshnessAsync(CancellationToken ct)
++    {
++        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
++        try
++        {
++            while (await timer.WaitForNextTickAsync(ct))
++            {
++                if (View != "history" || _error is not null)
++                    ScheduleRefresh();
++            }
++        }
++        catch (OperationCanceledException) when (ct.IsCancellationRequested)
++        {
++        }
++    }
++
++    private async Task RefreshAsync()
++    {
++        if (_lifetime.IsCancellationRequested)
++            return;
++        if (!_refresh.Wait(0))
++        {
++            _refreshPending = true;
++            return;
++        }
++
++        try
++        {
++            do
++            {
++                _refreshPending = false;
++                await LoadViewAsync(_lifetime.Token);
++            } while (_refreshPending && !_lifetime.IsCancellationRequested);
++        }
++        catch (SqlException ex)
++        {
++            Logger.LogWarning("Could not load dashboard data. SQL error {Number}", ex.Number);
++            _error = "The database is unavailable. The last displayed values may be stale.";
++            _stations = _stations.Select(station => station with
++            {
++                Feed = Updates.Get(station.Options.Id),
++                Wait = new WaitEstimate(null, "Database unavailable")
++            }).ToArray();
++        }
++        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
++        {
++        }
++        finally
++        {
++            _refresh.Release();
++        }
++    }
++
++    private async Task LoadViewAsync(CancellationToken ct)
++    {
++        if (View == "history")
++        {
++            _report = Store.IsConfigured ? await Store.ReportAsync(TelemetryOptions.UtcTime(_appliedFrom),
++                TelemetryOptions.UtcTime(_appliedThrough.AddDays(1)), _appliedStation, ct) : null;
++        }
++        else
++        {
++            var now = Clock.GetUtcNow().UtcDateTime;
++            var stations = new List<StationDisplay>();
++            foreach (var station in Options.Stations)
++            {
++                var feed = Updates.Get(station.Id);
++                var trips = Store.IsConfigured ? await Store.RecentAsync(station.Id, ct) : [];
++                var queue = Store.IsConfigured ? await Store.LatestQueueAsync(station.Id, ct) : null;
++                stations.Add(new(station, feed, trips.FirstOrDefault(), queue,
++                    WaitEstimate.Calculate(trips, queue, feed, station, Options, now)));
++            }
++            _stations = stations.ToArray();
++        }
++
++        _error = null;
++    }
++
++    private string StationName(string stationId) =>
++        Options.Stations.FirstOrDefault(station => station.Id == stationId)?.Name ?? stationId;
++
++    private static string Format(DateTime? time) => time is { } value
++        ? TelemetryOptions.SiteTime(value).ToString("dd MMM HH:mm:ss")
++        : "Unavailable";
++
++    private string RecordAge(DateTime? timestamp)
++    {
++        if (timestamp is null)
++            return "";
++        var elapsed = Clock.GetUtcNow().UtcDateTime - timestamp.Value;
++        return elapsed.TotalMinutes < 1 ? "(under a minute ago)" : $"({elapsed.TotalMinutes:N0} min ago)";
++    }
++
++    private static string IntervalLabel(WaitEstimate estimate) => estimate.TypicalIntervalMinutes is { } interval
++        ? $"{interval:N1} min"
++        : "Unavailable";
++
++    private static string WaitLabel(WaitEstimate estimate) => estimate.MinimumMinutes is { } min
++        ? $"{min}–{estimate.MaximumMinutes} min"
++        : $"Unavailable · {estimate.Status}";
++
++    public async ValueTask DisposeAsync()
++    {
++        Updates.Changed -= ScheduleRefresh;
++        await _lifetime.CancelAsync();
++        if (_timer is not null)
++            await _timer;
++    }
++}
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Components/Routes.razor b/ScaleDashboardDemo/ScaleDashboardDemo/Components/Routes.razor
+new file mode 100644
+index 0000000..6a8c3fb
+--- /dev/null
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/Components/Routes.razor
+@@ -0,0 +1,6 @@
++<Router AppAssembly="typeof(App).Assembly" NotFoundPage="typeof(ScaleDashboardDemo.Client.Pages.NotFound)">
++    <Found Context="routeData">
++        <RouteView RouteData="routeData" DefaultLayout="typeof(MainLayout)" />
++        <FocusOnNavigate RouteData="routeData" Selector="h1" />
++    </Found>
++</Router>
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Hubs/DashboardHub.cs b/ScaleDashboardDemo/ScaleDashboardDemo/Hubs/DashboardHub.cs
+deleted file mode 100644
+index 852b0e7..0000000
+--- a/ScaleDashboardDemo/ScaleDashboardDemo/Hubs/DashboardHub.cs
++++ /dev/null
+@@ -1,6 +0,0 @@
+-﻿namespace ScaleDashboardDemo.Hub
+-{
+-    public class DashboardHub
+-    {
+-    }
+-}
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Hubs/DashboardUpdateService.cs b/ScaleDashboardDemo/ScaleDashboardDemo/Hubs/DashboardUpdateService.cs
+index 7d1fd57..3883407 100644
+--- a/ScaleDashboardDemo/ScaleDashboardDemo/Hubs/DashboardUpdateService.cs
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/Hubs/DashboardUpdateService.cs
+@@ -1,6 +1,25 @@
+-﻿namespace ScaleDashboardDemo.Hubs
++using System.Collections.Concurrent;
++
++namespace ScaleDashboardDemo.Hubs;
++
++public sealed record FeedStatus(string State, DateTime? LastAcceptedUtc = null);
++
++public sealed class DashboardUpdateService
+ {
+-    public class DashboardUpdateService
++    private readonly ConcurrentDictionary<string, FeedStatus> feeds = new();
++    public event Action? Changed;
++
++    public FeedStatus Get(string stationId) => feeds.GetValueOrDefault(stationId) ?? new FeedStatus("Not configured");
++
++    public void Set(string stationId, string state, DateTime? acceptedAt = null, bool forceRefresh = false)
+     {
++        var previous = Get(stationId);
++        var next = new FeedStatus(state, acceptedAt ?? previous.LastAcceptedUtc);
++        if (previous == next && !forceRefresh)
++            return;
++        feeds[stationId] = next;
++        Invalidate();
+     }
++
++    public void Invalidate() => Changed?.Invoke();
+ }
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Program.cs b/ScaleDashboardDemo/ScaleDashboardDemo/Program.cs
+index 6ac2dbf..426fa37 100644
+--- a/ScaleDashboardDemo/ScaleDashboardDemo/Program.cs
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/Program.cs
+@@ -1,44 +1,53 @@
++using System.Net;
+ using MudBlazor.Services;
+-using ScaleDashboardDemo.Client.Pages;
+ using ScaleDashboardDemo.Components;
++using ScaleDashboardDemo.Hubs;
++using ScaleDashboardDemo.Telemetry;
+ 
+ var builder = WebApplication.CreateBuilder(args);
+-
+-// Add services to the container.
+-builder.Services.AddRazorComponents()
+-    .AddInteractiveServerComponents()
+-    .AddInteractiveWebAssemblyComponents();
++builder.Services.AddWindowsService(options => options.ServiceName = "ScaleDash");
++builder.Services.AddRazorComponents().AddInteractiveServerComponents();
+ builder.Services.AddMudServices();
+-var apiUrl = builder.Configuration["DashboardApiUrl"] ?? "https://localhost:7098";
+-builder.Services.AddHttpClient("DashboardApi", client =>
+-{
+-    client.BaseAddress = new Uri(apiUrl);
+-});
+-//
+-builder.Services.AddScoped(sp => sp.GetRequiredService<IHttpClientFactory>().CreateClient("DashboardApi"));
++builder.Services.AddOptions<TelemetryOptions>()
++    .BindConfiguration("Telemetry")
++    .Validate(options => options.IsValid(), "Configure one Top and one Lower station with distinct indicator identities and valid ports.")
++    .ValidateOnStart();
++builder.Services.AddSingleton(TimeProvider.System);
++builder.Services.AddSingleton<TelemetryStore>();
++builder.Services.AddSingleton<DashboardUpdateService>();
++builder.Services.AddHostedService<ScaleTcpWorker>();
+ 
+ var app = builder.Build();
+ 
+-// Configure the HTTP request pipeline.
+-if (app.Environment.IsDevelopment()) 
+-{
+-    app.UseWebAssemblyDebugging();
+-}
+-else
++app.Use(async (context, next) =>
+ {
++    var request = context.Request;
++    var address = context.Connection.RemoteIpAddress;
++    if (address?.IsIPv4MappedToIPv6 == true)
++        address = address.MapToIPv4();
++
++    var origin = request.Headers.Origin;
++    var localHost = request.Host.Host is "localhost" or "127.0.0.1" or "[::1]";
++    var validOrigin = origin.Count == 0 ||
++        origin.Count == 1 && string.Equals(origin[0], $"{request.Scheme}://{request.Host}",
++            StringComparison.OrdinalIgnoreCase);
++    if (address is null || !IPAddress.IsLoopback(address) || !localHost || !validOrigin)
++    {
++        context.Response.StatusCode = StatusCodes.Status403Forbidden;
++        return;
++    }
++
++    await next(context);
++});
++
++if (!app.Environment.IsDevelopment())
+     app.UseExceptionHandler("/Error", createScopeForErrors: true);
+-    // The default HSTS value is 30 days. You may want to change this for production scenarios, see https://aka.ms/aspnetcore-hsts.
+-    app.UseHsts();
+-}
+-app.UseStatusCodePagesWithReExecute("/not-found", createScopeForStatusCodePages: true);
+-app.UseHttpsRedirection();
+ 
++app.UseStatusCodePagesWithReExecute("/not-found", createScopeForStatusCodePages: true);
+ app.UseAntiforgery();
+-
+ app.MapStaticAssets();
+ app.MapRazorComponents<App>()
+     .AddInteractiveServerRenderMode()
+-    .AddInteractiveWebAssemblyRenderMode()
+-    .AddAdditionalAssemblies(typeof(ScaleDashboardDemo.Client._Imports).Assembly);
++    .AddAdditionalAssemblies(typeof(ScaleDashboardDemo.Client.Pages.NotFound).Assembly);
+ 
+ app.Run();
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Properties/launchSettings.json b/ScaleDashboardDemo/ScaleDashboardDemo/Properties/launchSettings.json
+index 1ec76fe..429c802 100644
+--- a/ScaleDashboardDemo/ScaleDashboardDemo/Properties/launchSettings.json
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/Properties/launchSettings.json
+@@ -1,25 +1,23 @@
+ {
+   "$schema": "https://json.schemastore.org/launchsettings.json",
+-    "profiles": {
+-      "http": {
+-        "commandName": "Project",
+-        "dotnetRunMessages": true,
+-        "launchBrowser": true,
+-        "inspectUri": "{wsProtocol}://{url.hostname}:{url.port}/_framework/debug/ws-proxy?browser={browserInspectUri}",
+-        "applicationUrl": "http://localhost:5259",
+-        "environmentVariables": {
+-          "ASPNETCORE_ENVIRONMENT": "Development"
+-        }
+-      },
+-      "https": {
+-        "commandName": "Project",
+-        "dotnetRunMessages": true,
+-        "launchBrowser": true,
+-        "inspectUri": "{wsProtocol}://{url.hostname}:{url.port}/_framework/debug/ws-proxy?browser={browserInspectUri}",
+-        "applicationUrl": "https://localhost:7098;http://localhost:5259",
+-        "environmentVariables": {
+-          "ASPNETCORE_ENVIRONMENT": "Development"
+-        }
++  "profiles": {
++    "http": {
++      "commandName": "Project",
++      "dotnetRunMessages": true,
++      "launchBrowser": true,
++      "applicationUrl": "http://localhost:5259",
++      "environmentVariables": {
++        "ASPNETCORE_ENVIRONMENT": "Development"
++      }
++    },
++    "https": {
++      "commandName": "Project",
++      "dotnetRunMessages": true,
++      "launchBrowser": true,
++      "applicationUrl": "https://localhost:7098;http://localhost:5259",
++      "environmentVariables": {
++        "ASPNETCORE_ENVIRONMENT": "Development"
+       }
+     }
+   }
++}
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/ScaleDashboardDemo.csproj b/ScaleDashboardDemo/ScaleDashboardDemo/ScaleDashboardDemo.csproj
+index 870ee68..cd1854e 100644
+--- a/ScaleDashboardDemo/ScaleDashboardDemo/ScaleDashboardDemo.csproj
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/ScaleDashboardDemo.csproj
+@@ -9,7 +9,9 @@
+ 
+   <ItemGroup>
+     <ProjectReference Include="..\ScaleDashboardDemo.Client\ScaleDashboardDemo.Client.csproj" />
+-    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.Server" Version="10.0.15" />
++    <PackageReference Include="Dapper" Version="2.1.100" />
++    <PackageReference Include="Microsoft.Data.SqlClient" Version="7.0.4" />
++    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.16" />
+   </ItemGroup>
+ 
+ </Project>
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/CrlfBuffer.cs b/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/CrlfBuffer.cs
+new file mode 100644
+index 0000000..aef0e33
+--- /dev/null
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/CrlfBuffer.cs
+@@ -0,0 +1,29 @@
++namespace ScaleDashboardDemo.Telemetry;
++
++public sealed class CrlfBuffer
++{
++    private readonly byte[] frame = new byte[TelemetryOptions.MaximumFrameBytes];
++    private int length;
++    private bool previousCr;
++    private bool overflow;
++
++    // A complete oversized record has no payload. Its partial bytes are never passed to the parser.
++    public bool Push(byte next, out byte[]? payload)
++    {
++        payload = null;
++        var complete = previousCr && next == 10;
++        previousCr = next == 13;
++        if (length < frame.Length)
++            frame[length++] = next;
++        else
++            overflow = true;
++
++        if (!complete)
++            return false;
++        if (!overflow)
++            payload = frame[..length];
++        length = 0;
++        overflow = false;
++        return true;
++    }
++}
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/ScaleTcpWorker.cs b/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/ScaleTcpWorker.cs
+new file mode 100644
+index 0000000..1391b13
+--- /dev/null
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/ScaleTcpWorker.cs
+@@ -0,0 +1,140 @@
++using System.Net.Sockets;
++using Microsoft.Data.SqlClient;
++using Microsoft.Extensions.Options;
++using ScaleDashboardDemo.Hubs;
++
++namespace ScaleDashboardDemo.Telemetry;
++
++public sealed class ScaleTcpWorker(IOptions<TelemetryOptions> options, TelemetryStore store,
++    DashboardUpdateService dashboard, TimeProvider clock, ILogger<ScaleTcpWorker> logger) : BackgroundService
++{
++    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
++        Task.WhenAll(options.Value.Stations.Where(station => station.Host.Length > 0)
++            .Select(station => CollectAsync(station, stoppingToken)));
++
++    private async Task CollectAsync(StationOptions station, CancellationToken ct)
++    {
++        if (!store.IsConfigured)
++        {
++            dashboard.Set(station.Id, "Database not configured");
++            return;
++        }
++
++        var reconnectSeconds = 1;
++        try
++        {
++            while (!ct.IsCancellationRequested)
++            {
++                try
++                {
++                    await RetryDatabaseAsync(station, () => ProcessPendingAsync(station, "Connecting", ct),
++                        "Connecting", ct);
++
++                    using var client = new TcpClient();
++                    client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
++                    try
++                    {
++                        client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 30);
++                        client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 10);
++                    }
++                    catch (SocketException ex)
++                    {
++                        logger.LogDebug(ex, "Using OS keepalive defaults for {Station}", station.Id);
++                    }
++
++                    using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
++                    {
++                        timeout.CancelAfter(TimeSpan.FromSeconds(5));
++                        await client.ConnectAsync(station.Host, station.Port, timeout.Token);
++                    }
++                    dashboard.Set(station.Id, "Connected");
++                    await ReadFramesAsync(station, client.GetStream(), () => reconnectSeconds = 1, ct);
++                }
++                catch (Exception ex) when (!ct.IsCancellationRequested &&
++                    ex is IOException or SocketException or OperationCanceledException)
++                {
++                    dashboard.Set(station.Id, "Reconnecting");
++                    logger.LogWarning(ex, "{Station} feed disconnected. Reconnecting in {Delay} seconds",
++                        station.Id, reconnectSeconds);
++                    await Task.Delay(TimeSpan.FromSeconds(reconnectSeconds), ct);
++                    reconnectSeconds = Math.Min(reconnectSeconds * 2, 30);
++                }
++            }
++        }
++        catch (OperationCanceledException) when (ct.IsCancellationRequested)
++        {
++            // Normal host shutdown.
++        }
++    }
++
++    private async Task ReadFramesAsync(StationOptions station, NetworkStream stream, Action onRecord, CancellationToken ct)
++    {
++        var frame = new CrlfBuffer();
++        var buffer = new byte[4096];
++        while (true)
++        {
++            var count = await stream.ReadAsync(buffer, ct);
++            if (count == 0)
++                throw new IOException("The indicator closed its TCP stream.");
++
++            var receivedAt = clock.GetUtcNow().UtcDateTime;
++            for (var i = 0; i < count; i++)
++            {
++                if (!frame.Push(buffer[i], out var raw))
++                    continue;
++                if (raw is null)
++                {
++                    logger.LogWarning("{Station} exceeded the {Limit}-byte frame limit", station.Id,
++                        TelemetryOptions.MaximumFrameBytes);
++                    continue;
++                }
++
++                var arrivalId = Guid.NewGuid();
++                await RetryDatabaseAsync(station, async () =>
++                {
++                    await store.StoreRawAsync(arrivalId, station, receivedAt, raw, ct);
++                    await ProcessPendingAsync(station, "Connected", ct);
++                }, "Connected", ct);
++                onRecord();
++            }
++        }
++    }
++
++    private async Task ProcessPendingAsync(StationOptions station, string state, CancellationToken ct)
++    {
++        while (await store.GetPendingAsync(station.IndicatorId, ct) is { } pending)
++        {
++            var parsed = StatisticsFrame.Parse(pending.RawBytes);
++            var outcome = await store.ProcessAsync(station, pending, parsed, ct);
++            if (outcome.BootChanged)
++                logger.LogInformation("{Station} indicator boot identifier changed to {Boot}", station.Id, parsed.Header?.Boot);
++            if (outcome.MissingBefore > 0)
++                logger.LogWarning("{Station} missed {Count} sequence number(s) before record {Sequence}",
++                    station.Id, outcome.MissingBefore, parsed.Header?.Sequence);
++            if (outcome.Outcome is "Malformed" or "UnknownType")
++                logger.LogWarning("{Station} frame {FrameId} marked {Outcome}", station.Id, pending.FrameId, outcome.Outcome);
++            if (outcome.Outcome is "Startup" or "Trip")
++                dashboard.Set(station.Id, state, pending.ReceivedAtUtc, forceRefresh: outcome.Outcome == "Trip");
++        }
++    }
++
++    private async Task RetryDatabaseAsync(StationOptions station, Func<Task> operation, string resumeState,
++        CancellationToken ct)
++    {
++        while (true)
++        {
++            try
++            {
++                await operation();
++                dashboard.Set(station.Id, resumeState);
++                return;
++            }
++            catch (SqlException ex) when (!ct.IsCancellationRequested)
++            {
++                dashboard.Set(station.Id, "Database unavailable");
++                logger.LogWarning("SQL error {Number} for {Station}. Retrying in five seconds", ex.Number, station.Id);
++                await Task.Delay(TimeSpan.FromSeconds(5), ct);
++            }
++        }
++    }
++}
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/StatisticsFrame.cs b/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/StatisticsFrame.cs
+new file mode 100644
+index 0000000..c55e279
+--- /dev/null
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/StatisticsFrame.cs
+@@ -0,0 +1,82 @@
++using System.Globalization;
++using System.Text;
++using static System.Globalization.NumberStyles;
++
++namespace ScaleDashboardDemo.Telemetry;
++
++public sealed record RecordHeader(long Boot, long Sequence, DateTime DeviceAtUtc, string Kind);
++
++public sealed record CarSummary(DateTime StartAtUtc, int Groups, int GroupsA, int GroupsB, int People, decimal Kg,
++    decimal PercentUsed, int ManualNet, int Undos, int Lost, int Discarded, decimal MaxKg, int MaxPeople, bool Partial);
++
++public sealed record StatisticsFrame(RecordHeader? Header, string Outcome, CarSummary? Trip = null,
++    string? SettingsVersion = null, int? ActiveScales = null)
++{
++    private static readonly CultureInfo Culture = CultureInfo.InvariantCulture;
++
++    public static StatisticsFrame Parse(byte[] raw)
++    {
++        if (raw.Length < 3 || raw[^2] != 13 || raw[^1] != 10)
++            return new(null, "Malformed");
++        var ascii = raw.AsSpan(0, raw.Length - 2);
++        foreach (var value in ascii)
++        {
++            if (value is < 32 or > 126)
++                return new(null, "Malformed");
++        }
++
++        var fields = Encoding.ASCII.GetString(ascii).Split(',');
++        if (fields.Length < 4 || fields[0].Length is 0 or > 32 ||
++            !long.TryParse(fields[1], None, Culture, out var sequence) || sequence <= 0 ||
++            !long.TryParse(fields[2], None, Culture, out var boot) || !TryTime(fields[3], out var timestamp))
++            return new(null, "Malformed");
++
++        var header = new RecordHeader(boot, sequence, timestamp, fields[0]);
++        if (header.Kind is not ("S" or "T"))
++            return new(header, "UnknownType");
++        var required = header.Kind == "S" ? 7 : 19;
++        if (fields.Length < required || fields[4] != "0" || fields.Take(required).Any(string.IsNullOrEmpty))
++            return new(header, "Malformed");
++
++        if (header.Kind == "S")
++            return fields[6] is "1" or "2" && fields[5].Length <= 256
++                ? new(header, "Startup", SettingsVersion: fields[5], ActiveScales: fields[6][0] - '0')
++                : new(header, "Malformed");
++
++        if (!TryTime(fields[5], out var start) || start > timestamp ||
++            !TryCount(fields[6], out var groups) || !TryCount(fields[7], out var groupsA) ||
++            !TryCount(fields[8], out var groupsB) ||
++            !int.TryParse(fields[9], AllowLeadingSign, Culture, out var people) ||
++            !TryDecimal(fields[10], out var kg) || !TryDecimal(fields[11], out var percent) ||
++            fields[12][0] is not ('+' or '-') ||
++            !int.TryParse(fields[12], AllowLeadingSign, Culture, out var manual) ||
++            !TryCount(fields[13], out var undos) || !TryCount(fields[14], out var lost) ||
++            !TryCount(fields[15], out var discarded) ||
++            !TryDecimal(fields[16], out var maxKg) || maxKg <= 0 ||
++            !TryCount(fields[17], out var maxPeople) || maxPeople == 0 || fields[18] is not ("0" or "1"))
++            return new(header, "Malformed");
++
++        return new(header, "Trip", new CarSummary(start, groups, groupsA, groupsB, people,
++            kg, percent, manual, undos, lost, discarded, maxKg, maxPeople, fields[18] == "1"));
++    }
++
++    private static bool TryCount(string value, out int number) => int.TryParse(value, None, Culture, out number);
++
++    private static bool TryDecimal(string value, out decimal number)
++    {
++        number = 0;
++        return value.Length >= 3 && value[^2] == '.' && char.IsAsciiDigit(value[^1]) &&
++            decimal.TryParse(value, AllowLeadingSign | AllowDecimalPoint, Culture, out number) &&
++            number is >= -999999999.9m and <= 999999999.9m;
++    }
++
++    private static bool TryTime(string value, out DateTime utc)
++    {
++        utc = default;
++        if (!DateTime.TryParseExact(value, "yyyy-MM-dd'T'HH:mm:ss", Culture, DateTimeStyles.None, out var local) ||
++            local.Year is < 2000 or > 2199)
++            return false;
++        utc = TelemetryOptions.UtcTime(local);
++        return true;
++    }
++}
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/TelemetryOptions.cs b/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/TelemetryOptions.cs
+new file mode 100644
+index 0000000..6e9379c
+--- /dev/null
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/TelemetryOptions.cs
+@@ -0,0 +1,41 @@
++namespace ScaleDashboardDemo.Telemetry;
++
++public sealed class TelemetryOptions
++{
++    public const int MaximumFrameBytes = 4096;
++    public const int MaximumQueuePeople = 10000;
++    public static readonly TimeZoneInfo SiteZone = TimeZoneInfo.FindSystemTimeZoneById("Africa/Johannesburg");
++
++    public StationOptions[] Stations { get; init; } = [];
++    public int MaximumDepartureIntervalMinutes { get; init; } = 30;
++    public int QueueCountLifetimeMinutes { get; init; } = 5;
++
++    public bool IsValid() =>
++        Stations.Length == 2 &&
++        Stations.Select(station => station.Id).ToHashSet(StringComparer.Ordinal).SetEquals(["Top", "Lower"]) &&
++        Stations.Select(station => station.IndicatorId).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 2 &&
++        Stations.All(station => station.Id is "Top" or "Lower" && station.Name.Length is > 0 and <= 100 &&
++            station.IndicatorId.Length is > 0 and <= 80 &&
++            (station.Host.Length == 0 || Uri.CheckHostName(station.Host) != UriHostNameType.Unknown) &&
++            station.Port is >= 1 and <= 65535) &&
++        Stations.Where(station => station.Host.Length > 0)
++            .Select(station => (station.Host.ToUpperInvariant(), station.Port)).Distinct().Count() ==
++        Stations.Count(station => station.Host.Length > 0) &&
++        MaximumDepartureIntervalMinutes is >= 1 and <= 180 &&
++        QueueCountLifetimeMinutes is >= 1 and <= 60;
++
++    public static DateTime SiteTime(DateTime utc) =>
++        TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), SiteZone);
++
++    public static DateTime UtcTime(DateTime local) =>
++        TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(local, DateTimeKind.Unspecified), SiteZone);
++}
++
++public sealed class StationOptions
++{
++    public string Id { get; init; } = "";
++    public string Name { get; init; } = "";
++    public string IndicatorId { get; init; } = "";
++    public string Host { get; init; } = "";
++    public int Port { get; init; } = 5;
++}
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/TelemetryStore.cs b/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/TelemetryStore.cs
+new file mode 100644
+index 0000000..86bb86b
+--- /dev/null
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/TelemetryStore.cs
+@@ -0,0 +1,178 @@
++using Dapper;
++using Microsoft.Data.SqlClient;
++
++namespace ScaleDashboardDemo.Telemetry;
++
++public sealed record PendingFrame(long FrameId, DateTime ReceivedAtUtc, byte[] RawBytes);
++public sealed record ImportOutcome(string Outcome, long MissingBefore, bool BootChanged);
++public sealed record TripRow(long TripId, string IndicatorId, string StationId, long Boot, long Sequence,
++    DateTime StartAtUtc, DateTime EndAtUtc, DateTime ReceivedAtUtc, int People, decimal Kg, decimal PercentUsed,
++    decimal MaxKg, int MaxPeople, bool Partial);
++public sealed record QueueObservation(DateTime ObservedAtUtc, int PeopleWaiting, bool ServiceRunning);
++public sealed record TripTotals(long TripCount, long People, decimal Kg);
++public sealed record TripReport(TripTotals Totals, IReadOnlyList<TripRow> Rows);
++
++public sealed class TelemetryStore(IConfiguration configuration)
++{
++    private readonly string? connectionString = configuration.GetConnectionString("ScaleDatabase");
++
++    private const string TripFields = """
++        TripId, IndicatorId, StationId, Boot, Sequence, StartAtUtc, EndAtUtc, ReceivedAtUtc,
++        People, Kg, PercentUsed, MaxKg, MaxPeople, Partial
++        """;
++
++    public bool IsConfigured => !string.IsNullOrWhiteSpace(connectionString);
++
++    private async Task<SqlConnection> OpenAsync(CancellationToken ct)
++    {
++        var connection = new SqlConnection(connectionString);
++        try
++        {
++            await connection.OpenAsync(ct);
++            return connection;
++        }
++        catch
++        {
++            await connection.DisposeAsync();
++            throw;
++        }
++    }
++
++    public async Task StoreRawAsync(Guid arrivalId, StationOptions station, DateTime receivedAtUtc,
++        byte[] rawBytes, CancellationToken ct)
++    {
++        await using var connection = await OpenAsync(ct);
++        await connection.ExecuteAsync(new CommandDefinition("""
++            IF NOT EXISTS (SELECT 1 FROM dbo.IndicatorFrames WHERE ArrivalId = @arrivalId)
++                INSERT dbo.IndicatorFrames (ArrivalId, IndicatorId, StationId, ReceivedAtUtc, RawBytes)
++                VALUES (@arrivalId, @IndicatorId, @StationId, @receivedAtUtc, @rawBytes);
++            """, new { arrivalId, station.IndicatorId, StationId = station.Id, receivedAtUtc, rawBytes },
++            cancellationToken: ct));
++    }
++
++    public async Task<PendingFrame?> GetPendingAsync(string indicatorId, CancellationToken ct)
++    {
++        await using var connection = await OpenAsync(ct);
++        return await connection.QuerySingleOrDefaultAsync<PendingFrame>(new CommandDefinition("""
++            SELECT TOP (1) FrameId, ReceivedAtUtc, RawBytes
++            FROM dbo.IndicatorFrames WHERE IndicatorId = @indicatorId AND Outcome IS NULL ORDER BY FrameId;
++            """, new { indicatorId }, cancellationToken: ct));
++    }
++
++    public async Task<ImportOutcome> ProcessAsync(StationOptions station, PendingFrame pending,
++        StatisticsFrame parsed, CancellationToken ct)
++    {
++        await using var connection = await OpenAsync(ct);
++        await using var transaction = await connection.BeginTransactionAsync(ct);
++        var completed = await connection.ExecuteScalarAsync<string?>(new CommandDefinition("""
++            SELECT Outcome FROM dbo.IndicatorFrames WITH (UPDLOCK, HOLDLOCK) WHERE FrameId = @FrameId;
++            """, new { pending.FrameId }, transaction, cancellationToken: ct));
++        if (completed is not null)
++            return new(completed, 0, false);
++
++        var outcome = parsed.Outcome;
++        var bootChanged = false;
++        long missingBefore = 0;
++        if (parsed.Header is { } header)
++        {
++            var identity = new { station.IndicatorId, header.Boot, header.Sequence };
++            var duplicate = await connection.ExecuteScalarAsync<int>(new CommandDefinition("""
++                SELECT COUNT(*) FROM dbo.IndicatorRecords WITH (UPDLOCK, HOLDLOCK)
++                WHERE IndicatorId = @IndicatorId AND Boot = @Boot AND Sequence = @Sequence;
++                """, identity, transaction, cancellationToken: ct));
++            if (duplicate > 0)
++                outcome = "Duplicate";
++            else
++            {
++                var latestBoot = await connection.ExecuteScalarAsync<long?>(new CommandDefinition("""
++                    SELECT TOP (1) Boot FROM dbo.IndicatorRecords WHERE IndicatorId = @IndicatorId ORDER BY FrameId DESC;
++                    """, identity, transaction, cancellationToken: ct));
++                bootChanged = latestBoot.HasValue && latestBoot != header.Boot;
++                var maxSequence = await connection.ExecuteScalarAsync<long?>(new CommandDefinition("""
++                    SELECT MAX(Sequence) FROM dbo.IndicatorRecords WHERE IndicatorId = @IndicatorId AND Boot = @Boot;
++                    """, identity, transaction, cancellationToken: ct));
++                if (header.Sequence > (maxSequence ?? 0))
++                    missingBefore = header.Sequence - (maxSequence ?? 0) - 1;
++
++                await connection.ExecuteAsync(new CommandDefinition("""
++                    INSERT dbo.IndicatorRecords
++                        (IndicatorId, Boot, Sequence, FrameId, Kind, DeviceAtUtc, Outcome, MissingBefore, SettingsVersion, ActiveScales)
++                    VALUES (@IndicatorId, @Boot, @Sequence, @FrameId, @Kind, @DeviceAtUtc, @outcome, @missingBefore,
++                        @SettingsVersion, @ActiveScales);
++                    """, new { station.IndicatorId, header.Boot, header.Sequence, pending.FrameId, header.Kind,
++                        header.DeviceAtUtc, outcome, missingBefore, parsed.SettingsVersion, parsed.ActiveScales },
++                    transaction, cancellationToken: ct));
++
++                if (parsed.Trip is { } trip)
++                    await connection.ExecuteAsync(new CommandDefinition("""
++                        INSERT dbo.TramTrips (FrameId, IndicatorId, StationId, Boot, Sequence, StartAtUtc, EndAtUtc,
++                            ReceivedAtUtc, [Groups], GroupsA, GroupsB, People, Kg, PercentUsed,
++                            ManualNet, Undos, Lost, Discarded, MaxKg, MaxPeople, Partial)
++                        VALUES (@FrameId, @IndicatorId, @StationId, @Boot, @Sequence, @StartAtUtc, @DeviceAtUtc,
++                            @ReceivedAtUtc, @Groups, @GroupsA, @GroupsB, @People, @Kg, @PercentUsed,
++                            @ManualNet, @Undos, @Lost, @Discarded, @MaxKg, @MaxPeople, @Partial);
++                        """, new { pending.FrameId, station.IndicatorId, StationId = station.Id, header.Boot,
++                            header.Sequence, trip.StartAtUtc, header.DeviceAtUtc, pending.ReceivedAtUtc,
++                            trip.Groups, trip.GroupsA, trip.GroupsB, trip.People, trip.Kg, trip.PercentUsed, trip.ManualNet,
++                            trip.Undos, trip.Lost, trip.Discarded, trip.MaxKg, trip.MaxPeople, trip.Partial },
++                        transaction, cancellationToken: ct));
++            }
++        }
++
++        await connection.ExecuteAsync(new CommandDefinition("""
++            UPDATE dbo.IndicatorFrames SET Outcome = @outcome WHERE FrameId = @FrameId;
++            """, new { outcome, pending.FrameId }, transaction, cancellationToken: ct));
++        await transaction.CommitAsync(ct);
++        return new(outcome, missingBefore, bootChanged);
++    }
++
++    public async Task<IReadOnlyList<TripRow>> RecentAsync(string stationId, CancellationToken ct)
++    {
++        await using var connection = await OpenAsync(ct);
++        return (await connection.QueryAsync<TripRow>(new CommandDefinition($"""
++            SELECT TOP (24) {TripFields} FROM dbo.TramTrips
++            WHERE StationId = @stationId ORDER BY EndAtUtc DESC, TripId DESC;
++            """, new { stationId }, cancellationToken: ct))).AsList();
++    }
++
++    public async Task<TripReport> ReportAsync(DateTime fromUtc, DateTime toUtc, string? stationId, CancellationToken ct)
++    {
++        await using var connection = await OpenAsync(ct);
++        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, ct);
++        using var query = await connection.QueryMultipleAsync(new CommandDefinition($"""
++            SELECT COUNT_BIG(*) TripCount, COALESCE(SUM(CONVERT(bigint, People)), 0) People,
++                COALESCE(SUM(Kg), 0) Kg
++            FROM dbo.TramTrips
++            WHERE EndAtUtc >= @fromUtc AND EndAtUtc < @toUtc AND (@stationId IS NULL OR StationId = @stationId);
++            SELECT TOP (200) {TripFields} FROM dbo.TramTrips
++            WHERE EndAtUtc >= @fromUtc AND EndAtUtc < @toUtc AND (@stationId IS NULL OR StationId = @stationId)
++            ORDER BY EndAtUtc DESC, TripId DESC;
++            """, new { fromUtc, toUtc, stationId }, transaction, cancellationToken: ct));
++        var totals = await query.ReadSingleAsync<TripTotals>();
++        var rows = (await query.ReadAsync<TripRow>()).AsList();
++        await transaction.CommitAsync(ct);
++        return new(totals, rows);
++    }
++
++    public async Task<QueueObservation?> LatestQueueAsync(string stationId, CancellationToken ct)
++    {
++        await using var connection = await OpenAsync(ct);
++        return await connection.QuerySingleOrDefaultAsync<QueueObservation>(new CommandDefinition("""
++            SELECT TOP (1) ObservedAtUtc, PeopleWaiting, ServiceRunning FROM dbo.QueueObservations
++            WHERE StationId = @stationId ORDER BY ObservedAtUtc DESC, ObservationId DESC;
++            """, new { stationId }, cancellationToken: ct));
++    }
++
++    public async Task RecordQueueAsync(string stationId, DateTime observedAtUtc, int peopleWaiting,
++        bool serviceRunning, CancellationToken ct)
++    {
++        if (stationId is not ("Top" or "Lower") || peopleWaiting is < 0 or > TelemetryOptions.MaximumQueuePeople)
++            throw new ArgumentOutOfRangeException(nameof(peopleWaiting));
++
++        await using var connection = await OpenAsync(ct);
++        await connection.ExecuteAsync(new CommandDefinition("""
++            INSERT dbo.QueueObservations (StationId, ObservedAtUtc, PeopleWaiting, ServiceRunning)
++            VALUES (@stationId, @observedAtUtc, @peopleWaiting, @serviceRunning);
++            """, new { stationId, observedAtUtc, peopleWaiting, serviceRunning }, cancellationToken: ct));
++    }
++}
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/WaitEstimate.cs b/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/WaitEstimate.cs
+new file mode 100644
+index 0000000..c51c14f
+--- /dev/null
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/Telemetry/WaitEstimate.cs
+@@ -0,0 +1,60 @@
++using ScaleDashboardDemo.Hubs;
++
++namespace ScaleDashboardDemo.Telemetry;
++
++public sealed record WaitEstimate(double? TypicalIntervalMinutes, string Status, int? MinimumMinutes = null,
++    int? MaximumMinutes = null)
++{
++    public static WaitEstimate Calculate(IReadOnlyList<TripRow> trips, QueueObservation? queue, FeedStatus feed,
++        StationOptions station, TelemetryOptions options, DateTime now)
++    {
++        var maximumInterval = TimeSpan.FromMinutes(options.MaximumDepartureIntervalMinutes);
++        var recent = trips.Where(trip => trip.IndicatorId.Equals(station.IndicatorId, StringComparison.OrdinalIgnoreCase) &&
++            trip.EndAtUtc <= now && now - trip.EndAtUtc <= TimeSpan.FromHours(2)).ToArray();
++        var intervals = new List<double>();
++        var served = new List<int>();
++        for (var i = 1; i < recent.Length; i++)
++        {
++            var newer = recent[i - 1];
++            var older = recent[i];
++            var interval = newer.EndAtUtc - older.EndAtUtc;
++            if (newer.Boot != older.Boot || newer.Sequence - older.Sequence != 1 ||
++                interval <= TimeSpan.Zero || interval > maximumInterval)
++                continue;
++
++            intervals.Add(interval.TotalMinutes);
++            served.Add(Math.Clamp(newer.People, 0, newer.MaxPeople));
++        }
++        intervals.Sort();
++        served.Sort();
++        var enoughHistory = intervals.Count >= 3;
++        double? typicalInterval = enoughHistory
++            ? (intervals[(intervals.Count - 1) / 2] + intervals[intervals.Count / 2]) / 2
++            : null;
++
++        if (queue is { ServiceRunning: false })
++            return new(typicalInterval, "Service paused");
++        if (feed.State != "Connected" || recent.Length == 0 || now - recent[0].EndAtUtc > maximumInterval)
++            return new(typicalInterval, "Waiting for a recent connected feed");
++        if (queue is null || queue.ObservedAtUtc > now ||
++            now - queue.ObservedAtUtc > TimeSpan.FromMinutes(options.QueueCountLifetimeMinutes))
++            return new(typicalInterval, "A fresh queue count is needed");
++        if (!enoughHistory || served[served.Count / 4] == 0)
++            return new(typicalInterval, "Insufficient recent boarding data");
++
++        var fastInterval = intervals[intervals.Count / 4];
++        var slowInterval = intervals[(intervals.Count - 1) * 3 / 4];
++        var highThroughput = served[(served.Count - 1) * 3 / 4];
++        var lowThroughput = served[served.Count / 4];
++        var elapsed = (now - recent[0].EndAtUtc).TotalMinutes;
++        if (elapsed > slowInterval)
++            return new(typicalInterval, "Awaiting the next car record");
++
++        double Estimate(double interval, int throughput) =>
++            Math.Max(0, interval - elapsed) + (Math.Ceiling((queue.PeopleWaiting + 1d) / throughput) - 1) * interval;
++
++        return new(typicalInterval, "Estimated",
++            (int)Math.Floor(Estimate(fastInterval, highThroughput)),
++            (int)Math.Ceiling(Estimate(slowInterval, lowThroughput)));
++    }
++}
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/appsettings.json b/ScaleDashboardDemo/ScaleDashboardDemo/appsettings.json
+index 824650f..7adfb0d 100644
+--- a/ScaleDashboardDemo/ScaleDashboardDemo/appsettings.json
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/appsettings.json
+@@ -5,6 +5,12 @@
+       "Microsoft.AspNetCore": "Warning"
+     }
+   },
+-  "AllowedHosts": "*",
+-  "DashboardApiUrl": "https://localhost:7098"
++  "AllowedHosts": "localhost;127.0.0.1;[::1]",
++  "Urls": "http://localhost:5259",
++  "Telemetry": {
++    "Stations": [
++      { "Id": "Top", "Name": "Top Station", "IndicatorId": "top-zm510", "Host": "", "Port": 5 },
++      { "Id": "Lower", "Name": "Lower Station", "IndicatorId": "lower-zm510", "Host": "", "Port": 5 }
++    ]
++  }
+ }
+diff --git a/ScaleDatabase/ScaleDatabase.sqlproj b/ScaleDatabase/ScaleDatabase.sqlproj
+index 3eb78a7..fd287c3 100644
+--- a/ScaleDatabase/ScaleDatabase.sqlproj
++++ b/ScaleDatabase/ScaleDatabase.sqlproj
+@@ -1,4 +1,4 @@
+-﻿<?xml version="1.0" encoding="utf-8"?>
++<?xml version="1.0" encoding="utf-8"?>
+ <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003" ToolsVersion="4.0">
+   <PropertyGroup>
+     <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
+@@ -55,6 +55,10 @@
+   <Import Condition="'$(SQLDBExtensionsRefPath)' != ''" Project="$(SQLDBExtensionsRefPath)\Microsoft.Data.Tools.Schema.SqlTasks.targets" />
+   <Import Condition="'$(SQLDBExtensionsRefPath)' == ''" Project="$(MSBuildExtensionsPath)\Microsoft\VisualStudio\v$(VisualStudioVersion)\SSDT\Microsoft.Data.Tools.Schema.SqlTasks.targets" />
+   <ItemGroup>
++    <Build Include="dbo\Tables\IndicatorFrames.sql" />
++    <Build Include="dbo\Tables\IndicatorRecords.sql" />
++    <Build Include="dbo\Tables\TramTrips.sql" />
++    <Build Include="dbo\Tables\QueueObservations.sql" />
+     <Folder Include="Properties" />
+   </ItemGroup>
+ </Project>
+\ No newline at end of file
+diff --git a/ScaleDatabase/dbo/Tables/IndicatorFrames.sql b/ScaleDatabase/dbo/Tables/IndicatorFrames.sql
+new file mode 100644
+index 0000000..f858ed5
+--- /dev/null
++++ b/ScaleDatabase/dbo/Tables/IndicatorFrames.sql
+@@ -0,0 +1,12 @@
++CREATE TABLE dbo.IndicatorFrames (
++    FrameId bigint IDENTITY CONSTRAINT PK_IndicatorFrames PRIMARY KEY,
++    ArrivalId uniqueidentifier NOT NULL CONSTRAINT UQ_IndicatorFrames_Arrival UNIQUE,
++    IndicatorId nvarchar(80) NOT NULL,
++    StationId nvarchar(5) NOT NULL CONSTRAINT CK_IndicatorFrames_Station CHECK (StationId IN (N'Top', N'Lower')),
++    ReceivedAtUtc datetime2(3) NOT NULL,
++    RawBytes varbinary(4096) NOT NULL,
++    Outcome nvarchar(16) NULL
++);
++GO
++CREATE INDEX IX_IndicatorFrames_Pending
++    ON dbo.IndicatorFrames (IndicatorId, FrameId) INCLUDE (Outcome) WHERE Outcome IS NULL;
+diff --git a/ScaleDatabase/dbo/Tables/IndicatorRecords.sql b/ScaleDatabase/dbo/Tables/IndicatorRecords.sql
+new file mode 100644
+index 0000000..85963ee
+--- /dev/null
++++ b/ScaleDatabase/dbo/Tables/IndicatorRecords.sql
+@@ -0,0 +1,16 @@
++CREATE TABLE dbo.IndicatorRecords (
++    IndicatorId nvarchar(80) NOT NULL,
++    Boot bigint NOT NULL,
++    Sequence bigint NOT NULL CONSTRAINT CK_IndicatorRecords_Sequence CHECK (Sequence > 0),
++    FrameId bigint NOT NULL CONSTRAINT UQ_IndicatorRecords_Frame UNIQUE
++        CONSTRAINT FK_IndicatorRecords_Frame REFERENCES dbo.IndicatorFrames (FrameId),
++    Kind nvarchar(32) NOT NULL,
++    DeviceAtUtc datetime2(0) NOT NULL,
++    Outcome nvarchar(16) NOT NULL,
++    MissingBefore bigint NOT NULL,
++    SettingsVersion nvarchar(256) NULL,
++    ActiveScales int NULL,
++    CONSTRAINT PK_IndicatorRecords PRIMARY KEY (IndicatorId, Boot, Sequence)
++);
++GO
++CREATE INDEX IX_IndicatorRecords_LastFrame ON dbo.IndicatorRecords (IndicatorId, FrameId DESC) INCLUDE (Boot);
+diff --git a/ScaleDatabase/dbo/Tables/QueueObservations.sql b/ScaleDatabase/dbo/Tables/QueueObservations.sql
+new file mode 100644
+index 0000000..db67ffb
+--- /dev/null
++++ b/ScaleDatabase/dbo/Tables/QueueObservations.sql
+@@ -0,0 +1,11 @@
++CREATE TABLE dbo.QueueObservations (
++    ObservationId bigint IDENTITY CONSTRAINT PK_QueueObservations PRIMARY KEY,
++    StationId nvarchar(5) NOT NULL CONSTRAINT CK_QueueObservations_Station CHECK (StationId IN (N'Top', N'Lower')),
++    ObservedAtUtc datetime2(3) NOT NULL,
++    PeopleWaiting int NOT NULL CONSTRAINT CK_QueueObservations_Count CHECK (PeopleWaiting BETWEEN 0 AND 10000),
++    ServiceRunning bit NOT NULL
++);
++GO
++CREATE INDEX IX_QueueObservations_StationObserved
++    ON dbo.QueueObservations (StationId, ObservedAtUtc DESC, ObservationId DESC)
++    INCLUDE (PeopleWaiting, ServiceRunning);
+diff --git a/ScaleDatabase/dbo/Tables/TramTrips.sql b/ScaleDatabase/dbo/Tables/TramTrips.sql
+new file mode 100644
+index 0000000..1d26d2d
+--- /dev/null
++++ b/ScaleDatabase/dbo/Tables/TramTrips.sql
+@@ -0,0 +1,30 @@
++CREATE TABLE dbo.TramTrips (
++    TripId bigint IDENTITY CONSTRAINT PK_TramTrips PRIMARY KEY,
++    FrameId bigint NOT NULL CONSTRAINT UQ_TramTrips_Frame UNIQUE
++        CONSTRAINT FK_TramTrips_Record REFERENCES dbo.IndicatorRecords (FrameId),
++    IndicatorId nvarchar(80) NOT NULL,
++    StationId nvarchar(5) NOT NULL CONSTRAINT CK_TramTrips_Station CHECK (StationId IN (N'Top', N'Lower')),
++    Boot bigint NOT NULL,
++    Sequence bigint NOT NULL,
++    StartAtUtc datetime2(0) NOT NULL,
++    EndAtUtc datetime2(0) NOT NULL,
++    ReceivedAtUtc datetime2(3) NOT NULL,
++    [Groups] int NOT NULL,
++    GroupsA int NOT NULL,
++    GroupsB int NOT NULL,
++    People int NOT NULL,
++    Kg decimal(10,1) NOT NULL,
++    PercentUsed decimal(10,1) NOT NULL,
++    ManualNet int NOT NULL,
++    Undos int NOT NULL,
++    Lost int NOT NULL,
++    Discarded int NOT NULL,
++    MaxKg decimal(10,1) NOT NULL CONSTRAINT CK_TramTrips_MaxKg CHECK (MaxKg > 0),
++    MaxPeople int NOT NULL CONSTRAINT CK_TramTrips_MaxPeople CHECK (MaxPeople > 0),
++    Partial bit NOT NULL
++);
++GO
++CREATE INDEX IX_TramTrips_StationEnd ON dbo.TramTrips (StationId, EndAtUtc DESC, TripId DESC);
++GO
++CREATE INDEX IX_TramTrips_End ON dbo.TramTrips (EndAtUtc DESC, TripId DESC)
++    INCLUDE (StationId, People, Kg);
+-- 
+2.56.1
+
+
+From 13531e89e998306a9a4a363940707982736bbdb7 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 12:56:15 +0200
+Subject: [PATCH 2/2] Enable development user secrets for the Blazor host
+
+---
+ README.md                                           | 13 +++++++------
+ .../ScaleDashboardDemo/ScaleDashboardDemo.csproj    |  1 +
+ 2 files changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/README.md b/README.md
+index 1f6c5e5..9dd988f 100644
+--- a/README.md
++++ b/README.md
+@@ -4,17 +4,18 @@ ScaleDash collects completed-car records from the Top and Lower Weighcomm ZM510
+ 
+ ## Run Phase 1 locally
+ 
++Use a supported .NET 10 SDK and ASP.NET Core runtime with the current security servicing updates. Microsoft patches CVE-2026-136568 in ASP.NET Core and Microsoft.Extensions.Validation 10.0.16. [Microsoft security advisory](https://github.com/advisories/GHSA-rqwp-67g9-2w53)
++
+ 1. Create a SQL Server database named `ScaleDash`. Publish `ScaleDatabase/ScaleDatabase.sqlproj` using Visual Studio with SSDT, or run the scripts in `ScaleDatabase/dbo/Tables` in this order: IndicatorFrames, IndicatorRecords, TramTrips, QueueObservations.
+-2. Set the database and commissioned endpoint addresses outside source control. For example, from PowerShell at the solution root:
++2. For development, use **Manage User Secrets** on the Blazor host project `ScaleDashboardDemo/ScaleDashboardDemo` and store the connection string under `ConnectionStrings:ScaleDatabase`. If you already stored it under a different `UserSecretsId`, keep that ID in the host project or re-enter the setting through **Manage User Secrets** after applying the patch. Leave both indicator hosts blank until the endpoints are commissioned.
++
++   From the solution root in Git Bash or PowerShell:
+ 
+-   ```powershell
+-   $env:ConnectionStrings__ScaleDatabase = 'Server=localhost;Database=ScaleDash;Integrated Security=True;Encrypt=True'
+-   $env:Telemetry__Stations__0__Host = 'top-indicator-ip-or-hostname'
+-   $env:Telemetry__Stations__1__Host = 'lower-indicator-ip-or-hostname'
++   ```bash
+    dotnet run --project ScaleDashboardDemo/ScaleDashboardDemo --launch-profile http
+    ```
+ 
+-   The default indicator port is 5. Set `Telemetry__Stations__0__Port` or `Telemetry__Stations__1__Port` if commissioning uses different ports. Keep each configured indicator ID stable across IP changes. Give replacements a new ID. Use a trusted SQL Server certificate for the encrypted connection.
++   To override an indicator host for a Git Bash session, run `export Telemetry__Stations__0__Host='top-indicator-hostname'`. In PowerShell use `$env:Telemetry__Stations__0__Host = 'top-indicator-hostname'`. Station index 0 is Top and index 1 is Lower. The default indicator port is 5. Keep the indicator ID stable across IP changes and give a replacement unit a new ID. Use a trusted SQL Server certificate for the encrypted connection.
+ 
+ 3. Open `http://localhost:5259`. **Live operations** shows the latest committed trip per station. **Trip history** filters by local dates and station. **Queue and wait** records manual counts and running/paused status, and shows a provisional estimate when the connection, recent trips and the queue observation are fresh.
+ 
+diff --git a/ScaleDashboardDemo/ScaleDashboardDemo/ScaleDashboardDemo.csproj b/ScaleDashboardDemo/ScaleDashboardDemo/ScaleDashboardDemo.csproj
+index cd1854e..605db9b 100644
+--- a/ScaleDashboardDemo/ScaleDashboardDemo/ScaleDashboardDemo.csproj
++++ b/ScaleDashboardDemo/ScaleDashboardDemo/ScaleDashboardDemo.csproj
+@@ -5,6 +5,7 @@
+     <Nullable>enable</Nullable>
+     <ImplicitUsings>enable</ImplicitUsings>
+     <BlazorDisableThrowNavigationException>true</BlazorDisableThrowNavigationException>
++    <UserSecretsId>ScaleDash-Development-8ddc3714886f4daba9d17ac59d1522b1</UserSecretsId>
+   </PropertyGroup>
+ 
+   <ItemGroup>
+-- 
+2.56.1
+

@@ -1,6 +1,7 @@
 using MudBlazor.Services;
 using ScaleDashboardDemo.Client.Pages;
 using ScaleDashboardDemo.Components;
+using ScaleDashboardDemo.Hubs;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -8,7 +9,8 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddRazorComponents()
     .AddInteractiveServerComponents()
     .AddInteractiveWebAssemblyComponents();
-builder.Services.AddMudServices();
+builder.Services.AddMudServices(); 
+builder.Services.AddHostedService<DashboardUpdateService>();
 var apiUrl = builder.Configuration["DashboardApiUrl"] ?? "https://localhost:7098";
 builder.Services.AddHttpClient("DashboardApi", client =>
 {
@@ -16,6 +18,7 @@ builder.Services.AddHttpClient("DashboardApi", client =>
 });
 //
 builder.Services.AddScoped(sp => sp.GetRequiredService<IHttpClientFactory>().CreateClient("DashboardApi"));
+
 
 var app = builder.Build();
 
@@ -40,5 +43,6 @@ app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode()
     .AddInteractiveWebAssemblyRenderMode()
     .AddAdditionalAssemblies(typeof(ScaleDashboardDemo.Client._Imports).Assembly);
+app.MapHub<DashboardHub>("/dashboardHub");
 
 app.Run();
